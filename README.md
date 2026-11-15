@@ -1,0 +1,55 @@
+# afterhours
+
+A dark, mobile-first anonymous messaging MVP built with Next.js App Router, TypeScript, Tailwind CSS 4, and Appwrite Cloud TablesDB.
+
+## Implementation plan
+
+1. Establish Appwrite email and Google authentication, then exchange the Appwrite JWT for a short-lived HTTP-only app cookie.
+2. Store profiles, friendships, invitations, conversations, memberships, messages, read states, blocks, and reports in private Appwrite tables.
+3. Route all database access through server handlers. Authenticate every request and enforce friend or active-group membership before reading or writing a conversation.
+4. Build responsive Chats, Friends, Groups, Invitations, and Profile screens with search, empty states, errors, and confirmation for leaving groups.
+5. Provision required tables, columns, and indexes using the setup script, then verify with lint and production build.
+
+## Configure Appwrite
+
+1. Copy `.env.example` to `.env.local` and fill in the endpoint, project ID, and server API key. Keep `.env.local` private; it is ignored by Git. The API key must never use a `NEXT_PUBLIC_` name.
+2. Use `APPWRITE_DATABASE_ID=afterhours` or choose another ID consistently.
+3. In Appwrite Console, add your local and production application origins to **Auth → Security → Platforms → Web**. Enable Email/Password and Google in **Auth → Settings → Auth methods** and configure the Google OAuth client credentials there.
+4. Run `npm run db:setup` to create a serverless TablesDB database, private tables, columns, and indexes. It leaves dedicated capacity unset to use the free shared database tier. The API key needs database/table read/write permissions.
+5. Run `npm run dev` and open `http://localhost:3000`.
+
+The Next.js scripts start Node with its system CA store enabled so the server can validate Appwrite HTTPS certificates in environments that install trusted local certificate authorities.
+
+`NEXT_PUBLIC_APPWRITE_ENDPOINT` and `NEXT_PUBLIC_APPWRITE_PROJECT_ID` are public identifiers. `APPWRITE_API_KEY` is server-only. The server uses the key to access tables whose client permissions are empty; the server route performs the user and membership checks before each operation. Do not expose the API key or give client apps direct database access.
+
+## Data model
+
+| Table | Purpose | Important indexes |
+| --- | --- | --- |
+| `profiles` | UID-to-username profile | unique `username` |
+| `friendships` | Pending and accepted friend edges | `from`, `to` |
+| `invitations` | Explicit group invitations and responses | `to`, `conversationId` |
+| `conversations` | Private and group conversation metadata | server filters by participant or membership |
+| `memberships` | Group membership history; `leftAt` revokes access | `conversationId`, `userId` |
+| `messages` | Message body, moderation sender ID, timestamp | `conversationId`, `senderId` |
+| `read_states` | Per-user read timestamp for unread counts | `userId`, `conversationId` |
+| `blocks` | Block relationships checked before friend requests | `from`, `to` |
+| `reports` | Private moderation submissions | See Appwrite console for moderation access |
+
+Tables have no client permissions and row security is enabled. Messages store `senderId` for moderation, but message APIs omit that field and return only a boolean used to align the current user's bubbles. Usernames and profile pictures never appear in the conversation UI. Group membership is checked on every message read and send; leaving sets `leftAt` and prevents subsequent access. A new invitation is required to join again.
+
+## Current MVP scope
+
+- Working email/password signup, sign-in, password recovery, Google OAuth, an explicit Google-link action from an already signed-in profile, and profile setup after either sign-in method.
+- Username/UID search, friend request send/accept/decline, private chats for accepted friends, group creation, invitation accept/decline, and leaving a group.
+- Text messages, timestamps, anonymous presentation, polling updates, unread counts, server-side membership checks, block/report endpoints, and basic server-side message/invitation throttles.
+- Account recovery email delivery depends on Appwrite email templates and configured redirect origins. Google sign-in requires the provider credentials in the Appwrite Console.
+
+The profile offers an explicit confirmation before starting Google identity linking on the already authenticated Appwrite account. Automatic same-email account merging is Appwrite-managed; configure and verify its verified-email behavior in your project before launch. Moderation tooling and transactional rate limiting are not included yet. Messages update by short polling; Appwrite Realtime can replace polling when a per-user permission model is introduced.
+
+## Security notes
+
+- The API key pasted during setup should be rotated in Appwrite after it has been placed in a local environment, since it was shared in chat. Never commit it.
+- Set strong database/API key scopes, restrict Web platform origins, and configure email and OAuth redirects before deployment.
+- Account sessions are created on Appwrite. The browser obtains a short-lived JWT and sends it to `/api/session`, which verifies it before setting the app's HTTP-only cookie. The server revalidates that JWT on each data request.
+- The Appwrite API key bypasses Appwrite row permissions, so all database access stays server-side and routes must retain their explicit authorization checks.

@@ -1,0 +1,28 @@
+{
+  "name": "project1",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "node --use-system-ca node_modules/next/dist/bin/next dev --webpack",
+    "build": "node --use-system-ca node_modules/next/dist/bin/next build --webpack",
+    "start": "node --use-system-ca node_modules/next/dist/bin/next start",
+    "lint": "eslint",
+    "db:setup": "node --use-system-ca --env-file=.env.local scripts/setup-appwrite.mjs",
+    "appwrite:local-platform": "node --use-system-ca --env-file=.env.local scripts/ensure-local-platform.mjs"
+  },
+  "dependencies": {
+    "next": "16.4.4",
+    "react": "19.3.0",
+    "react-dom": "19.3.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/turbopack": "^4",
+    "@types/node": "^20",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "eslint": "^9",
+    "eslint-config-next": "16.4.4",
+    "tailwindcss": "^4",
+    "typescript": "^5"
+  }
+}

@@ -1,0 +1,211 @@
+import { NextRequest, NextResponse } from "next/server";
+import { cookies } from "next/headers";
+import { collection, dbRequest, documentId, queryEqual, verifyJwt } from "@/lib/appwrite";
+
+type Doc = Record<string, unknown> & { $id: string };
+type List = { rows: Doc[]; total: number };
+const esc = encodeURIComponent;
+const q = (field: string, value: string) => `?queries[]=${esc(queryEqual(field, value))}&limit=100`;
+
+async function list(name: string, field?: string, value?: string) {
+  const suffix = field && value ? q(field, value) : "?limit=100";
+  const result = await dbRequest<List>(`${collection(name)}${suffix}`);
+  return { documents: result.rows, total: result.total };
+}
+async function create(name: string, data: Record<string, unknown>, id = documentId()) {
+  return dbRequest<Doc>(collection(name), "POST", { rowId: id, data, permissions: [] });
+}
+async function update(name: string, id: string, data: Record<string, unknown>) {
+  return dbRequest<Doc>(`${collection(name)}/${id}`, "PATCH", { data });
+}
+async function remove(name: string, id: string) {
+  return dbRequest(`${collection(name)}/${id}`, "DELETE");
+}
+const profile = async (id: string) => {
+  try { return await dbRequest<Doc>(`${collection("profiles")}/${id}`); } catch { return null; }
+};
+const isFriend = async (a: string, b: string) => {
+  const [outgoing, incoming, blocksOut, blocksIn] = await Promise.all([list("friendships", "from", a), list("friendships", "from", b), list("blocks", "from", a), list("blocks", "from", b)]);
+  if ([...blocksOut.documents, ...blocksIn.documents].some((d) => (d.from === a && d.to === b) || (d.from === b && d.to === a))) return false;
+  return [...outgoing.documents, ...incoming.documents].some((d) => d.status === "accepted" && ((d.from === a && d.to === b) || (d.from === b && d.to === a)));
+};
+async function authorizedConversation(id: string, userId: string) {
+  const conversations = await list("conversations");
+  const convo = conversations.documents.find((d) => d.$id === id);
+  if (!convo) throw new Error("Conversation not found");
+  if (convo.kind === "group") {
+    const members = await list("memberships", "conversationId", id);
+    if (!members.documents.some((d) => d.userId === userId && !d.leftAt)) throw new Error("You no longer have access to this group");
+  } else {
+    const pair = (convo.participants as string[]) || [];
+    if (!pair.includes(userId) || pair.length !== 2 || !(await isFriend(pair[0], pair[1]))) throw new Error("You are not authorized to read this conversation");
+  }
+  return convo;
+}
+
+export async function POST(request: NextRequest) {
+  try {
+    const jwt = (await cookies()).get("anon_session")?.value;
+    if (!jwt) return NextResponse.json({ error: "Sign in to continue" }, { status: 401 });
+    const user = await verifyJwt(jwt);
+    const input = await request.json();
+    const action = input.action as string;
+    const me = user.$id;
+
+    if (action === "bootstrap") {
+      const p = await profile(me);
+      const [outgoingFriends, incomingFriends] = await Promise.all([list("friendships", "from", me), list("friendships", "to", me)]);
+      const friends = { documents: [...outgoingFriends.documents, ...incomingFriends.documents] };
+      const invites = await list("invitations", "to", me);
+      const memberships = await list("memberships", "userId", me);
+      const readStates = await list("read_states", "userId", me);
+      const conversations = await list("conversations");
+      const visible = await Promise.all(conversations.documents.filter((c) => c.kind === "group"
+        ? memberships.documents.some((m) => m.conversationId === c.$id && !m.leftAt)
+        : ((c.participants as string[]) || []).includes(me))
+        .map(async (c) => c.kind === "group" || (c.participants as string[]).length === 2 && await isFriend(me, (c.participants as string[]).find((id) => id !== me) || "") ? c : null));
+      const cleanConversations = await Promise.all(visible.filter(Boolean).map(async (conversation) => {
+        if (!conversation) return null;
+        const messages = await list("messages", "conversationId", conversation.$id);
+        const readAt = readStates.documents.find((state) => state.conversationId === conversation.$id)?.readAt || "";
+        const unreadCount = messages.documents.filter((message) => message.senderId !== me && String(message.createdAt) > String(readAt)).length;
+        return { $id: conversation.$id, kind: conversation.kind, title: conversation.title, unreadCount };
+      }));
+      return NextResponse.json({ user: { id: me, email: user.email, name: user.name }, profile: p,
+        friends: (await Promise.all(friends.documents.filter((d) => (d.from === me || d.to === me) && d.status === "accepted")
+          .map(async (d) => await isFriend(me, String(d.from === me ? d.to : d.from)) ? d : null))).filter(Boolean),
+        requests: friends.documents.filter((d) => d.to === me && d.status === "pending"),
+        sentRequests: friends.documents.filter((d) => d.from === me && d.status === "pending"),
+        invitations: invites.documents.filter((d) => d.status === "pending"), conversations: cleanConversations.filter(Boolean) });
+    }
+    if (action === "create-profile") {
+      const username = String(input.username || "").trim().toLowerCase();
+      if (!/^[a-z0-9_]{3,20}$/.test(username)) throw new Error("Use 3–20 letters, numbers, or underscores.");
+      const existing = await list("profiles", "username", username);
+      if (existing.documents.some((document) => document.userId !== me)) throw new Error("That username is taken.");
+      const current = await profile(me);
+      const saved = current
+        ? await update("profiles", me, { username })
+        : await create("profiles", { userId: me, username, createdAt: new Date().toISOString() }, me);
+      return NextResponse.json({ profile: saved });
+    }
+    if (!(await profile(me))) throw new Error("Finish your profile before using chats and invitations.");
+    if (action === "search") {
+      const term = String(input.term || "").trim().replace(/^@/, "").toLowerCase();
+      if (term.length < 2) return NextResponse.json({ results: [] });
+      const byName = await list("profiles", "username", term);
+      let byUid: Doc[] = [];
+      if (/^[a-f0-9]{20,36}$/i.test(term)) { const p = await profile(term); if (p) byUid = [p]; }
+      const results = [...new Map([...byName.documents, ...byUid].filter((p) => p.userId !== me).map((p) => [p.userId, { userId: p.userId, username: p.username }])).values()];
+      return NextResponse.json({ results });
+    }
+    if (action === "friend-request") {
+      const to = String(input.userId || "");
+      if (to === me || !(await profile(to))) throw new Error("User not found.");
+      if (!(await profile(me))) throw new Error("Choose a username first.");
+      if (await isFriend(me, to)) throw new Error("You are already friends.");
+      const blocks = await list("blocks");
+      if (blocks.documents.some((d) => (d.from === me && d.to === to) || (d.from === to && d.to === me))) throw new Error("This request cannot be sent.");
+      const [outgoingRequests, incomingRequests] = await Promise.all([list("friendships", "from", me), list("friendships", "from", to)]);
+      const requests = [...outgoingRequests.documents, ...incomingRequests.documents];
+      const old = requests.find((d) => d.status === "pending" && ((d.from === me && d.to === to) || (d.from === to && d.to === me)));
+      if (old) throw new Error("A request is already pending.");
+      const recent = outgoingRequests.documents.filter((d) => Date.now() - Date.parse(String(d.createdAt)) < 60 * 60 * 1000);
+      if (recent.length >= 20) throw new Error("Invitation limit reached. Try again later.");
+      return NextResponse.json({ request: await create("friendships", { from: me, to, status: "pending", createdAt: new Date().toISOString() }) });
+    }
+    if (action === "respond-friend") {
+      const edge = await dbRequest<Doc>(`${collection("friendships")}/${String(input.id)}`);
+      if (edge.to !== me || edge.status !== "pending") throw new Error("This request is no longer available.");
+      if (input.accept && (await list("blocks", "from", me)).documents.some((d) => d.to === edge.from) || input.accept && (await list("blocks", "from", String(edge.from))).documents.some((d) => d.to === me)) throw new Error("This request cannot be accepted.");
+      return NextResponse.json({ request: input.accept ? await update("friendships", edge.$id, { status: "accepted", respondedAt: new Date().toISOString() }) : await remove("friendships", edge.$id) });
+    }
+    if (action === "open-private") {
+      const other = String(input.userId || "");
+      if (!(await isFriend(me, other))) throw new Error("Private chats are available to accepted friends.");
+      const all = await list("conversations");
+      const found = all.documents.find((c) => c.kind === "private" && (c.participants as string[]).includes(me) && (c.participants as string[]).includes(other));
+      if (found) return NextResponse.json({ conversation: found });
+      const conversation = await create("conversations", { kind: "private", participants: [me, other], createdAt: new Date().toISOString() });
+      return NextResponse.json({ conversation });
+    }
+    if (action === "create-group") {
+      const title = String(input.title || "").trim().slice(0, 48);
+      if (title.length < 2) throw new Error("Group name must be at least 2 characters.");
+      const conversation = await create("conversations", { kind: "group", title, ownerId: me, createdAt: new Date().toISOString() });
+      await create("memberships", { conversationId: conversation.$id, userId: me, joinedAt: new Date().toISOString() });
+      return NextResponse.json({ conversation });
+    }
+    if (action === "invite-group") {
+      const conversationId = String(input.conversationId || "");
+      const to = String(input.userId || "");
+      await authorizedConversation(conversationId, me);
+      const conversations = await list("conversations");
+      const group = conversations.documents.find((c) => c.$id === conversationId);
+      if (group?.kind !== "group" || group.ownerId !== me || !(await profile(to)) || to === me) throw new Error("Only the group creator can invite a valid user.");
+      const members = await list("memberships", "conversationId", conversationId);
+      if (members.documents.some((d) => d.userId === to && !d.leftAt)) throw new Error("That user is already in this group.");
+      const [invitations, outgoingInvitations] = await Promise.all([list("invitations", "to", to), list("invitations", "from", me)]);
+      if (invitations.documents.some((d) => d.from === me && d.conversationId === conversationId && d.status === "pending")) throw new Error("An invitation is already pending.");
+      const recent = outgoingInvitations.documents.filter((d) => Date.now() - Date.parse(String(d.createdAt)) < 60 * 60 * 1000);
+      if (recent.length >= 20) throw new Error("Invitation limit reached. Try again later.");
+      return NextResponse.json({ invitation: await create("invitations", { conversationId, from: me, to, status: "pending", createdAt: new Date().toISOString() }) });
+    }
+    if (action === "respond-invite") {
+      const inv = await dbRequest<Doc>(`${collection("invitations")}/${String(input.id)}`);
+      if (inv.to !== me || inv.status !== "pending") throw new Error("This invitation is no longer available.");
+      if (input.accept) {
+        await create("memberships", { conversationId: inv.conversationId, userId: me, joinedAt: new Date().toISOString() });
+        await update("invitations", inv.$id, { status: "accepted", respondedAt: new Date().toISOString() });
+      } else await update("invitations", inv.$id, { status: "declined", respondedAt: new Date().toISOString() });
+      return NextResponse.json({ ok: true });
+    }
+    if (action === "leave-group") {
+      const conversationId = String(input.conversationId || "");
+      const members = await list("memberships", "conversationId", conversationId);
+      const membership = members.documents.find((m) => m.userId === me && !m.leftAt);
+      if (!membership) throw new Error("You are not an active member.");
+      return NextResponse.json({ membership: await update("memberships", membership.$id, { leftAt: new Date().toISOString() }) });
+    }
+    if (action === "messages") {
+      const convo = await authorizedConversation(String(input.conversationId || ""), me);
+      const result = await list("messages", "conversationId", convo.$id);
+      const messages = result.documents.filter((m) => !(m.deletedFor as string[] | undefined)?.includes(me)).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt))).slice(-100)
+        .map(({ senderId, ...message }) => ({ ...message, isMine: senderId === me }));
+      const states = await list("read_states", "userId", me);
+      const state = states.documents.find((document) => document.conversationId === convo.$id);
+      const readAt = new Date().toISOString();
+      if (state) await update("read_states", state.$id, { readAt });
+      else await create("read_states", { userId: me, conversationId: convo.$id, readAt });
+      return NextResponse.json({ messages });
+    }
+    if (action === "send-message") {
+      const conversationId = String(input.conversationId || "");
+      await authorizedConversation(conversationId, me);
+      const body = String(input.body || "").trim();
+      if (!body || body.length > 2000) throw new Error("Messages must be between 1 and 2,000 characters.");
+      const all = await list("messages", "senderId", me);
+      const recent = all.documents.filter((m) => Date.now() - Date.parse(String(m.createdAt)) < 60_000);
+      if (recent.length >= 20) throw new Error("Slow down for a moment before sending another message.");
+      const message = await create("messages", { conversationId, senderId: me, body, createdAt: new Date().toISOString() });
+      const { senderId, ...anonymous } = message;
+      return NextResponse.json({ message: { ...anonymous, isMine: senderId === me } });
+    }
+    if (action === "block") {
+      const to = String(input.userId || "");
+      if (to === me || !(await profile(to))) throw new Error("User not found.");
+      const found = (await list("blocks")).documents.find((b) => b.from === me && b.to === to);
+      return NextResponse.json({ block: found || await create("blocks", { from: me, to, createdAt: new Date().toISOString() }) });
+    }
+    if (action === "report") {
+      const target = String(input.userId || "");
+      const reason = String(input.reason || "").trim().slice(0, 500);
+      if (!reason) throw new Error("Add a short reason for the report.");
+      return NextResponse.json({ report: await create("reports", { reporterId: me, targetId: target, conversationId: String(input.conversationId || ""), reason, createdAt: new Date().toISOString() }) });
+    }
+    return NextResponse.json({ error: "Unknown action" }, { status: 400 });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Request failed";
+    return NextResponse.json({ error: message }, { status: message.includes("Sign in") ? 401 : 400 });
+  }
+}
