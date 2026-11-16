@@ -25,7 +25,7 @@ async function exists(path) {
 }
 
 const tables = {
-  profiles: { username: "s20", userId: "s36", createdAt: "s40" },
+  profiles: { username: "s20", userId: "s36", createdAt: "s40", themeMode: "s8?", accentColor: "s7?", avatarImage: "s36?", chatBackground: "s36?" },
   friendships: { from: "s36", to: "s36", status: "s12", createdAt: "s40", respondedAt: "s40?" },
   invitations: { conversationId: "s36", from: "s36", to: "s36", status: "s12", createdAt: "s40", respondedAt: "s40?" },
   conversations: { kind: "s12", participants: "a36?", title: "s48?", ownerId: "s36?", createdAt: "s40" },
@@ -37,6 +37,16 @@ const tables = {
 };
 
 if (!(await exists(`/tablesdb/${database}`))) await call("/tablesdb", "POST", { databaseId: database, name: "Afterhours" });
+if (!(await exists("/storage/buckets/afterhours-media"))) {
+  await call("/storage/buckets", "POST", {
+    bucketId: "afterhours-media",
+    name: "Afterhours private profile media",
+    permissions: [],
+    fileSecurity: true,
+    maximumFileSize: 200000,
+    allowedFileExtensions: ["webp"],
+  });
+}
 for (const [id, fields] of Object.entries(tables)) {
   await call(`/tablesdb/${database}/tables`, "POST", { tableId: id, name: id[0].toUpperCase() + id.slice(1), permissions: [], rowSecurity: true }, true);
   for (const [keyName, shape] of Object.entries(fields)) {

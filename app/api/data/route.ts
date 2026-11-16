@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
-import { collection, dbRequest, documentId, queryEqual, verifyJwt } from "@/lib/appwrite";
+import { collection, config, dbRequest, documentId, queryEqual, verifyJwt } from "@/lib/appwrite";
 
 type Doc = Record<string, unknown> & { $id: string };
 type List = { rows: Doc[]; total: number };
 const esc = encodeURIComponent;
 const q = (field: string, value: string) => `?queries[]=${esc(queryEqual(field, value))}&limit=100`;
+const mediaBucket = "afterhours-media";
 
 async function list(name: string, field?: string, value?: string) {
   const suffix = field && value ? q(field, value) : "?limit=100";
@@ -20,6 +21,40 @@ async function update(name: string, id: string, data: Record<string, unknown>) {
 }
 async function remove(name: string, id: string) {
   return dbRequest(`${collection(name)}/${id}`, "DELETE");
+}
+async function uploadImage(dataUrl: string, name: string) {
+  const encoded = dataUrl.match(/^data:image\/webp;base64,([a-z0-9+/]+={0,2})$/i)?.[1];
+  if (!encoded || dataUrl.length > 190_000) throw new Error("Choose a smaller WebP image and try again.");
+  const bytes = Buffer.from(encoded, "base64");
+  if (bytes.toString("ascii", 0, 4) !== "RIFF" || bytes.toString("ascii", 8, 12) !== "WEBP") {
+    throw new Error("That image could not be verified. Please choose another one.");
+  }
+  const form = new FormData();
+  form.append("fileId", documentId());
+  form.append("file", new Blob([bytes], { type: "image/webp" }), name);
+  const { endpoint, project, key } = config();
+  const response = await fetch(`${endpoint}/storage/buckets/${mediaBucket}/files`, {
+    method: "POST",
+    headers: { "X-Appwrite-Project": project, "X-Appwrite-Key": key },
+    body: form,
+    cache: "no-store",
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.message || "Couldn't save the image.");
+  return String(result.$id);
+}
+async function removeImage(id: string) {
+  if (!id) return;
+  const { endpoint, project, key } = config();
+  const response = await fetch(`${endpoint}/storage/buckets/${mediaBucket}/files/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: { "X-Appwrite-Project": project, "X-Appwrite-Key": key },
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    const result = await response.json().catch(() => ({}));
+    throw new Error(result.message || "Couldn't remove the previous image.");
+  }
 }
 async function removeAllFor(name: string, field: string, value: string) {
   let deleted = 0;
@@ -83,10 +118,13 @@ export async function POST(request: NextRequest) {
         const messages = await list("messages", "conversationId", conversation.$id);
         const readAt = readStates.documents.find((state) => state.conversationId === conversation.$id)?.readAt || "";
         const unreadCount = messages.documents.filter((message) => message.senderId !== me && String(message.createdAt) > String(readAt)).length;
+        const lastMessage = messages.documents.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0];
         const otherUserId = conversation.kind === "private" ? ((conversation.participants as string[]).find((id) => id !== me) || "") : "";
         const privateTitle = otherUserId ? (await profile(otherUserId))?.username : undefined;
         return { $id: conversation.$id, kind: conversation.kind,
-          ...(conversation.kind === "group" ? { title: conversation.title, ownerId: conversation.ownerId } : { title: privateTitle, otherUserId }), unreadCount };
+          ...(conversation.kind === "group" ? { title: conversation.title, ownerId: conversation.ownerId } : { title: privateTitle, otherUserId }),
+          preview: lastMessage ? String(lastMessage.body).slice(0, 90) : "Start a conversation",
+          lastMessageMine: lastMessage?.senderId === me, lastMessageAt: lastMessage?.createdAt || "", unreadCount };
       }));
       return NextResponse.json({ user: { id: me, email: user.email, name: user.name }, profile: p,
         friends: (await Promise.all(friends.documents.filter((d) => (d.from === me || d.to === me) && d.status === "accepted")
@@ -104,6 +142,50 @@ export async function POST(request: NextRequest) {
       const saved = current
         ? await update("profiles", me, { username })
         : await create("profiles", { userId: me, username, createdAt: new Date().toISOString() }, me);
+      return NextResponse.json({ profile: saved });
+    }
+    if (action === "update-preferences") {
+      const current = await profile(me);
+      if (!current) throw new Error("Choose a username before saving your appearance.");
+      const changes: Record<string, string> = {};
+      if ("themeMode" in input) {
+        if (input.themeMode !== "light" && input.themeMode !== "dark") throw new Error("Choose a valid theme.");
+        changes.themeMode = input.themeMode;
+      }
+      if ("accentColor" in input) {
+        const accentColor = String(input.accentColor || "");
+        if (!/^#[a-f0-9]{6}$/i.test(accentColor)) throw new Error("Choose a valid accent color.");
+        changes.accentColor = accentColor;
+      }
+      const newImages: string[] = [];
+      const oldImages: string[] = [];
+      try {
+        for (const key of ["avatarImage", "chatBackground"] as const) {
+          if (!(key in input)) continue;
+          const image = String(input[key] || "");
+          const oldImage = String(current[key] || "");
+          if (image) {
+            const fileId = await uploadImage(image, `${key}.webp`);
+            changes[key] = fileId;
+            newImages.push(fileId);
+          } else {
+            changes[key] = "";
+          }
+          if (oldImage && oldImage !== changes[key]) oldImages.push(oldImage);
+        }
+      } catch (error) {
+        await Promise.all(newImages.map(removeImage));
+        throw error;
+      }
+      if (Object.keys(changes).length === 0) throw new Error("Choose an appearance setting to update.");
+      let saved: Doc;
+      try {
+        saved = await update("profiles", me, changes);
+      } catch (error) {
+        await Promise.all(newImages.map(removeImage));
+        throw error;
+      }
+      await Promise.all(oldImages.map(removeImage));
       return NextResponse.json({ profile: saved });
     }
     if (!(await profile(me))) throw new Error("Finish your profile before using chats and invitations.");
@@ -140,11 +222,12 @@ export async function POST(request: NextRequest) {
     if (action === "open-private") {
       const other = String(input.userId || "");
       if (!(await isFriend(me, other))) throw new Error("Private chats are available to accepted friends.");
+      const otherProfile = await profile(other);
       const all = await list("conversations");
       const found = all.documents.find((c) => c.kind === "private" && (c.participants as string[]).includes(me) && (c.participants as string[]).includes(other));
-      if (found) return NextResponse.json({ conversation: found });
+      if (found) return NextResponse.json({ conversation: { ...found, title: otherProfile?.username || "friend" } });
       const conversation = await create("conversations", { kind: "private", participants: [me, other], createdAt: new Date().toISOString() });
-      return NextResponse.json({ conversation });
+      return NextResponse.json({ conversation: { ...conversation, title: otherProfile?.username || "friend" } });
     }
     if (action === "create-group") {
       const title = String(input.title || "").trim().slice(0, 48);
