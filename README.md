@@ -4,7 +4,7 @@ A dark, mobile-first anonymous messaging MVP built with Next.js App Router, Type
 
 ## Implementation plan
 
-1. Establish Appwrite email and Google authentication, then exchange the Appwrite JWT for a short-lived HTTP-only app cookie.
+1. Establish Appwrite email/password accounts with username/password sign-in, keep account recovery email-based, and exchange a verified Appwrite JWT for a short-lived HTTP-only app cookie.
 2. Store profiles, friendships, invitations, conversations, memberships, messages, read states, blocks, and reports in private Appwrite tables.
 3. Route all database access through server handlers. Authenticate every request and enforce friend or active-group membership before reading or writing a conversation.
 4. Build responsive Chats, Friends, Groups, Invitations, and Profile screens with search, empty states, errors, and confirmation for leaving groups.
@@ -14,7 +14,7 @@ A dark, mobile-first anonymous messaging MVP built with Next.js App Router, Type
 
 1. Copy `.env.example` to `.env.local` and fill in the endpoint, project ID, and server API key. Keep `.env.local` private; it is ignored by Git. The API key must never use a `NEXT_PUBLIC_` name.
 2. Use `APPWRITE_DATABASE_ID=afterhours` or choose another ID consistently.
-3. In Appwrite Console, add your local and production application origins to **Auth → Security → Platforms → Web**. Enable Email/Password and Google in **Auth → Settings → Auth methods** and configure the Google OAuth client credentials there.
+3. In Appwrite Console, add your local and production application origins to **Auth → Security → Platforms → Web**. Enable Email/Password in **Auth → Settings → Auth methods**. Google sign-in is not used.
 4. Run `npm run db:setup` to create a serverless TablesDB database, private tables, columns, and indexes. It leaves dedicated capacity unset to use the free shared database tier. The API key needs database/table read/write permissions.
 5. Run `npm run dev` and open `http://localhost:3000`.
 
@@ -40,12 +40,14 @@ Tables have no client permissions and row security is enabled. Messages store `s
 
 ## Current MVP scope
 
-- Working email/password signup, sign-in, password recovery, Google OAuth, an explicit Google-link action from an already signed-in profile, and profile setup after either sign-in method.
+- Working email/password signup, username/password sign-in through a server-side username lookup, email password recovery, and profile setup during registration. The login lookup never returns a user's email to the browser.
 - Username/UID search, friend request send/accept/decline, private chats for accepted friends, group creation, invitation accept/decline, and leaving a group.
 - Text messages, timestamps, anonymous presentation, polling updates, unread counts, server-side membership checks, block/report endpoints, and basic server-side message/invitation throttles.
-- Account recovery email delivery depends on Appwrite email templates and configured redirect origins. Google sign-in requires the provider credentials in the Appwrite Console.
+- Account recovery email delivery depends on Appwrite email templates and configured redirect origins.
 
-The profile offers an explicit confirmation before starting Google identity linking on the already authenticated Appwrite account. Automatic same-email account merging is Appwrite-managed; configure and verify its verified-email behavior in your project before launch. Moderation tooling and transactional rate limiting are not included yet. Messages update by short polling; Appwrite Realtime can replace polling when a per-user permission model is introduced.
+Moderation tooling and transactional rate limiting are not included yet. Messages update by short polling; Appwrite Realtime can replace polling when a per-user permission model is introduced.
+
+The username login route looks up a profile and account email using the server API key, submits the supplied password to Appwrite's standard email/password session endpoint, then stores only a verified short-lived JWT in the app's HTTP-only cookie. The API key must have `users.read` and `users.write` scopes in addition to database/table read/write scopes for this flow and secure session renewal.
 
 ## Security notes
 

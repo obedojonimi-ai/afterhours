@@ -21,6 +21,20 @@ async function update(name: string, id: string, data: Record<string, unknown>) {
 async function remove(name: string, id: string) {
   return dbRequest(`${collection(name)}/${id}`, "DELETE");
 }
+async function removeAllFor(name: string, field: string, value: string) {
+  let deleted = 0;
+  for (;;) {
+    const params = new URLSearchParams();
+    params.append("queries[]", queryEqual(field, value));
+    params.set("limit", "100");
+    const result = await dbRequest<List>(`${collection(name)}?${params.toString()}`);
+    if (result.rows.length === 0) return deleted;
+    for (const row of result.rows) {
+      await remove(name, row.$id);
+      deleted++;
+    }
+  }
+}
 const profile = async (id: string) => {
   try { return await dbRequest<Doc>(`${collection("profiles")}/${id}`); } catch { return null; }
 };
@@ -69,7 +83,10 @@ export async function POST(request: NextRequest) {
         const messages = await list("messages", "conversationId", conversation.$id);
         const readAt = readStates.documents.find((state) => state.conversationId === conversation.$id)?.readAt || "";
         const unreadCount = messages.documents.filter((message) => message.senderId !== me && String(message.createdAt) > String(readAt)).length;
-        return { $id: conversation.$id, kind: conversation.kind, title: conversation.title, unreadCount };
+        const otherUserId = conversation.kind === "private" ? ((conversation.participants as string[]).find((id) => id !== me) || "") : "";
+        const privateTitle = otherUserId ? (await profile(otherUserId))?.username : undefined;
+        return { $id: conversation.$id, kind: conversation.kind,
+          ...(conversation.kind === "group" ? { title: conversation.title, ownerId: conversation.ownerId } : { title: privateTitle, otherUserId }), unreadCount };
       }));
       return NextResponse.json({ user: { id: me, email: user.email, name: user.name }, profile: p,
         friends: (await Promise.all(friends.documents.filter((d) => (d.from === me || d.to === me) && d.status === "accepted")
@@ -155,33 +172,58 @@ export async function POST(request: NextRequest) {
       const inv = await dbRequest<Doc>(`${collection("invitations")}/${String(input.id)}`);
       if (inv.to !== me || inv.status !== "pending") throw new Error("This invitation is no longer available.");
       if (input.accept) {
-        await create("memberships", { conversationId: inv.conversationId, userId: me, joinedAt: new Date().toISOString() });
+        const group = await dbRequest<Doc>(`${collection("conversations")}/${String(inv.conversationId)}`);
+        if (group.kind !== "group") throw new Error("This group is no longer available.");
+        const memberships = await list("memberships", "conversationId", String(inv.conversationId));
+        const active = memberships.documents.some((membership) => membership.userId === me && !membership.leftAt);
+        if (!active) await create("memberships", { conversationId: inv.conversationId, userId: me, joinedAt: new Date().toISOString() });
         await update("invitations", inv.$id, { status: "accepted", respondedAt: new Date().toISOString() });
       } else await update("invitations", inv.$id, { status: "declined", respondedAt: new Date().toISOString() });
       return NextResponse.json({ ok: true });
     }
     if (action === "leave-group") {
       const conversationId = String(input.conversationId || "");
+      if (!/^[a-zA-Z0-9._-]{1,36}$/.test(conversationId)) throw new Error("Choose a valid group.");
+      const conversation = await dbRequest<Doc>(`${collection("conversations")}/${conversationId}`);
+      if (conversation.kind !== "group") throw new Error("This conversation is not a group.");
       const members = await list("memberships", "conversationId", conversationId);
       const membership = members.documents.find((m) => m.userId === me && !m.leftAt);
       if (!membership) throw new Error("You are not an active member.");
       return NextResponse.json({ membership: await update("memberships", membership.$id, { leftAt: new Date().toISOString() }) });
     }
+    if (action === "disband-group") {
+      const conversationId = String(input.conversationId || "");
+      if (!/^[a-zA-Z0-9._-]{1,36}$/.test(conversationId)) throw new Error("Choose a valid group.");
+      const group = await dbRequest<Doc>(`${collection("conversations")}/${conversationId}`);
+      if (group.kind !== "group" || group.ownerId !== me) throw new Error("Only the group creator can disband this group.");
+
+      // Removing the group record first makes every subsequent authorization check fail closed.
+      await remove("conversations", conversationId);
+      await Promise.all([
+        removeAllFor("messages", "conversationId", conversationId),
+        removeAllFor("memberships", "conversationId", conversationId),
+        removeAllFor("invitations", "conversationId", conversationId),
+        removeAllFor("read_states", "conversationId", conversationId),
+      ]);
+      return NextResponse.json({ ok: true });
+    }
     if (action === "messages") {
       const convo = await authorizedConversation(String(input.conversationId || ""), me);
       const result = await list("messages", "conversationId", convo.$id);
       const messages = result.documents.filter((m) => !(m.deletedFor as string[] | undefined)?.includes(me)).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt))).slice(-100)
-        .map(({ senderId, ...message }) => ({ ...message, isMine: senderId === me }));
+        .map(async ({ senderId, ...message }) => ({ ...message, isMine: senderId === me,
+          ...(convo.kind === "private" ? { senderUsername: (await profile(String(senderId)))?.username || "friend" } : {}) }));
+      const resolvedMessages = await Promise.all(messages);
       const states = await list("read_states", "userId", me);
       const state = states.documents.find((document) => document.conversationId === convo.$id);
       const readAt = new Date().toISOString();
       if (state) await update("read_states", state.$id, { readAt });
       else await create("read_states", { userId: me, conversationId: convo.$id, readAt });
-      return NextResponse.json({ messages });
+      return NextResponse.json({ messages: resolvedMessages });
     }
     if (action === "send-message") {
       const conversationId = String(input.conversationId || "");
-      await authorizedConversation(conversationId, me);
+      const conversation = await authorizedConversation(conversationId, me);
       const body = String(input.body || "").trim();
       if (!body || body.length > 2000) throw new Error("Messages must be between 1 and 2,000 characters.");
       const all = await list("messages", "senderId", me);
@@ -189,7 +231,8 @@ export async function POST(request: NextRequest) {
       if (recent.length >= 20) throw new Error("Slow down for a moment before sending another message.");
       const message = await create("messages", { conversationId, senderId: me, body, createdAt: new Date().toISOString() });
       const { senderId, ...anonymous } = message;
-      return NextResponse.json({ message: { ...anonymous, isMine: senderId === me } });
+      return NextResponse.json({ message: { ...anonymous, isMine: senderId === me,
+        ...(conversation.kind === "private" ? { senderUsername: (await profile(me))?.username || "friend" } : {}) } });
     }
     if (action === "block") {
       const to = String(input.userId || "");
