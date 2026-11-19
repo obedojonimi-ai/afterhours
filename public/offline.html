@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#faf7ff">
+    <title>Afterhours is offline</title>
+    <style>
+        :root {
+            color-scheme: light;
+            --ink: #281b35;
+            --muted: #84778f;
+            --accent: #c026d3
+        }
+
+        * {
+            box-sizing: border-box
+        }
+
+        body {
+            min-height: 100vh;
+            margin: 0;
+            display: grid;
+            place-items: center;
+            padding: 24px;
+            background: radial-gradient(ellipse at 50% 10%, #f3ddff, transparent 55%), #faf7ff;
+            color: var(--ink);
+            font: 16px/1.5 system-ui, sans-serif
+        }
+
+        main {
+            width: min(100%, 380px);
+            text-align: center
+        }
+
+        img {
+            width: 72px;
+            height: 72px;
+            margin-bottom: 20px
+        }
+
+        h1 {
+            margin: 0 0 8px;
+            font-size: 26px
+        }
+
+        p {
+            margin: 0;
+            color: var(--muted)
+        }
+
+        button {
+            margin-top: 24px;
+            padding: 12px 18px;
+            border: 0;
+            border-radius: 12px;
+            background: var(--accent);
+            color: white;
+            font: 700 14px system-ui, sans-serif
+        }
+    </style>
+</head>
+
+<body>
+    <main>
+        <img src="/icon-192.png" alt="">
+        <h1>You’re offline</h1>
+        <p>Your saved chats remain on this device. Reconnect to send messages and sync updates.</p>
+        <button onclick="location.reload()">Try again</button>
+    </main>
+</body>
+
+</html>

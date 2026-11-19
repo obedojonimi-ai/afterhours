@@ -5,6 +5,7 @@ import { collection, config, dbRequest, documentId, queryEqual, verifyJwt } from
 type Doc = Record<string, unknown> & { $id: string };
 type List = { rows: Doc[]; total: number };
 const mediaBucket = "afterhours-media";
+const conversationMessageLimit = 30;
 
 async function list(name: string, field?: string, value?: string, order?: { field: string; direction: "asc" | "desc" }) {
   const documents: Doc[] = [];
@@ -19,6 +20,20 @@ async function list(name: string, field?: string, value?: string, order?: { fiel
     total = result.total;
     documents.push(...result.rows);
     if (result.rows.length < 100 || documents.length >= total) break;
+    if (offset >= 100_000) throw new Error("Too many records to load safely. Please narrow the request.");
+  }
+  return { documents, total };
+}
+async function queryList(name: string, queries: string[], pageSize = 100) {
+  const documents: Doc[] = [];
+  let total = 0;
+  for (let offset = 0; ; offset += pageSize) {
+    const params = new URLSearchParams({ limit: String(pageSize), offset: String(offset) });
+    for (const query of queries) params.append("queries[]", query);
+    const result = await dbRequest<List>(`${collection(name)}?${params.toString()}`);
+    total = result.total;
+    documents.push(...result.rows);
+    if (result.rows.length < pageSize || documents.length >= total) break;
     if (offset >= 100_000) throw new Error("Too many records to load safely. Please narrow the request.");
   }
   return { documents, total };
@@ -69,7 +84,7 @@ async function removeImage(id: string) {
 }
 async function removeAllFor(name: string, field: string, value: string) {
   let deleted = 0;
-  for (;;) {
+  for (; ;) {
     const params = new URLSearchParams();
     params.append("queries[]", queryEqual(field, value));
     params.set("limit", "100");
@@ -114,37 +129,77 @@ export async function POST(request: NextRequest) {
     const me = user.$id;
 
     if (action === "bootstrap") {
-      const p = await profile(me);
-      const [outgoingFriends, incomingFriends] = await Promise.all([list("friendships", "from", me), list("friendships", "to", me)]);
-      const friends = { documents: [...outgoingFriends.documents, ...incomingFriends.documents] };
-      const invites = await list("invitations", "to", me);
-      const memberships = await list("memberships", "userId", me);
-      const readStates = await list("read_states", "userId", me);
-      const conversations = await list("conversations");
-      const visible = await Promise.all(conversations.documents.filter((c) => c.kind === "group"
-        ? memberships.documents.some((m) => m.conversationId === c.$id && !m.leftAt)
-        : ((c.participants as string[]) || []).includes(me))
-        .map(async (c) => c.kind === "group" || (c.participants as string[]).length === 2 && await isFriend(me, (c.participants as string[]).find((id) => id !== me) || "") ? c : null));
-      const cleanConversations = await Promise.all(visible.filter(Boolean).map(async (conversation) => {
-        if (!conversation) return null;
-        const messages = await list("messages", "conversationId", conversation.$id, { field: "createdAt", direction: "desc" });
-        const readAt = readStates.documents.find((state) => state.conversationId === conversation.$id)?.readAt || "";
-        const visibleMessages = messages.documents.filter((message) => !(message.deletedFor as string[] | undefined)?.includes(me));
-        const unreadCount = visibleMessages.filter((message) => message.senderId !== me && String(message.createdAt) > String(readAt)).length;
+      const privateConversationsRequest = queryList("conversations", [JSON.stringify({ method: "contains", attribute: "participants", values: [me] })]).catch((error: unknown) => {
+        if ((error as Error & { code?: number }).code !== 400) throw error;
+        return list("conversations");
+      });
+      const [p, outgoingFriends, incomingFriends, invites, memberships, readStates, outgoingBlocks, incomingBlocks, privateConversations] = await Promise.all([
+        profile(me),
+        list("friendships", "from", me),
+        list("friendships", "to", me),
+        list("invitations", "to", me),
+        list("memberships", "userId", me),
+        list("read_states", "userId", me),
+        list("blocks", "from", me),
+        list("blocks", "to", me),
+        privateConversationsRequest,
+      ]);
+      const friendEdges = [...outgoingFriends.documents, ...incomingFriends.documents];
+      const blockedUsers = new Set([
+        ...outgoingBlocks.documents.map((block) => String(block.to)),
+        ...incomingBlocks.documents.map((block) => String(block.from)),
+      ]);
+      const acceptedFriends = friendEdges.filter((edge) => edge.status === "accepted" && !blockedUsers.has(String(edge.from === me ? edge.to : edge.from)));
+      const friendIds = new Set(acceptedFriends.map((edge) => String(edge.from === me ? edge.to : edge.from)));
+      const activeGroupIds = [...new Set(memberships.documents.filter((membership) => !membership.leftAt).map((membership) => String(membership.conversationId)))];
+      const groupIdBatches = Array.from({ length: Math.ceil(activeGroupIds.length / 100) }, (_, index) => activeGroupIds.slice(index * 100, (index + 1) * 100));
+      const groupBatches = await Promise.all(groupIdBatches.map((ids) => queryList("conversations", [JSON.stringify({ method: "equal", attribute: "$id", values: ids })])));
+      const visibleGroups = groupBatches.flatMap((batch) => batch.documents).filter((conversation) => conversation.kind === "group");
+      const visiblePrivate = privateConversations.documents.filter((conversation) => {
+        const participants = (conversation.participants as string[]) || [];
+        const otherUserId = participants.find((id) => id !== me);
+        return conversation.kind === "private" && participants.length === 2 && !!otherUserId && friendIds.has(otherUserId);
+      });
+      const visible = [...visibleGroups, ...visiblePrivate];
+      const friendProfiles = await Promise.all([...friendIds].map(async (id) => [id, await profile(id)] as const));
+      const friendUsernames = new Map(friendProfiles.map(([id, value]) => [id, String(value?.username || "friend")]));
+      const readAtByConversation = new Map(readStates.documents.map((state) => [String(state.conversationId), String(state.readAt || "")]));
+      const cleanConversations = await Promise.all(visible.map(async (conversation) => {
+        const readAt = readAtByConversation.get(conversation.$id) || "";
+        const messageParams = new URLSearchParams({ limit: "30" });
+        messageParams.append("queries[]", queryEqual("conversationId", conversation.$id));
+        messageParams.append("queries[]", JSON.stringify({ method: "orderDesc", attribute: "createdAt" }));
+        const unreadParams = new URLSearchParams({ limit: "1" });
+        unreadParams.append("queries[]", queryEqual("conversationId", conversation.$id));
+        if (readAt) unreadParams.append("queries[]", JSON.stringify({ method: "greaterThan", attribute: "createdAt", values: [readAt] }));
+        unreadParams.append("queries[]", JSON.stringify({ method: "notEqual", attribute: "senderId", values: [me] }));
+        const [messages, unread] = await Promise.all([
+          dbRequest<List>(`${collection("messages")}?${messageParams.toString()}`),
+          dbRequest<List>(`${collection("messages")}?${unreadParams.toString()}`),
+        ]);
+        const visibleMessages = messages.rows.filter((message) => !(message.deletedFor as string[] | undefined)?.includes(me));
         const lastMessage = visibleMessages[0];
         const otherUserId = conversation.kind === "private" ? ((conversation.participants as string[]).find((id) => id !== me) || "") : "";
-        const privateTitle = otherUserId ? (await profile(otherUserId))?.username : undefined;
-        return { $id: conversation.$id, kind: conversation.kind,
-          ...(conversation.kind === "group" ? { title: conversation.title, ownerId: conversation.ownerId } : { title: privateTitle, otherUserId }),
+        const recentMessages = visibleMessages.slice(0, 30).reverse().map(({ senderId, ...message }) => ({
+          ...message,
+          isMine: senderId === me,
+          ...(conversation.kind === "private" ? { senderUsername: friendUsernames.get(String(senderId)) || "friend" } : {}),
+        }));
+        return {
+          $id: conversation.$id, kind: conversation.kind,
+          ...(conversation.kind === "group" ? { title: conversation.title, ownerId: conversation.ownerId } : { title: friendUsernames.get(otherUserId), otherUserId }),
           preview: lastMessage ? String(lastMessage.body).slice(0, 90) : "Start a conversation",
-          lastMessageMine: lastMessage?.senderId === me, lastMessageAt: lastMessage?.createdAt || "", unreadCount };
+          lastMessageMine: lastMessage?.senderId === me, lastMessageAt: lastMessage?.createdAt || "", unreadCount: unread.total, recentMessages,
+        };
       }));
-      return NextResponse.json({ user: { id: me, email: user.email, name: user.name }, profile: p,
-        friends: (await Promise.all(friends.documents.filter((d) => (d.from === me || d.to === me) && d.status === "accepted")
-          .map(async (d) => await isFriend(me, String(d.from === me ? d.to : d.from)) ? d : null))).filter(Boolean),
-        requests: friends.documents.filter((d) => d.to === me && d.status === "pending"),
-        sentRequests: friends.documents.filter((d) => d.from === me && d.status === "pending"),
-        invitations: invites.documents.filter((d) => d.status === "pending"), conversations: cleanConversations.filter(Boolean) });
+      return NextResponse.json({
+        user: { id: me, email: user.email, name: user.name }, profile: p,
+        friends: acceptedFriends,
+        friendUsernames: Object.fromEntries(friendUsernames),
+        requests: friendEdges.filter((d) => d.to === me && d.status === "pending"),
+        sentRequests: friendEdges.filter((d) => d.from === me && d.status === "pending"),
+        invitations: invites.documents.filter((d) => d.status === "pending"), conversations: cleanConversations.filter(Boolean)
+      });
     }
     if (action === "create-profile") {
       const username = String(input.username || "").trim().toLowerCase();
@@ -313,13 +368,30 @@ export async function POST(request: NextRequest) {
     }
     if (action === "messages") {
       const convo = await authorizedConversation(String(input.conversationId || ""), me);
-      const result = await list("messages", "conversationId", convo.$id, { field: "createdAt", direction: "desc" });
-      const messages = result.documents.filter((m) => !(m.deletedFor as string[] | undefined)?.includes(me)).slice(0, 100).reverse()
-        .map(async ({ senderId, ...message }) => ({ ...message, isMine: senderId === me,
-          ...(convo.kind === "private" ? { senderUsername: (await profile(String(senderId)))?.username || "friend" } : {}) }));
-      const resolvedMessages = await Promise.all(messages);
-      const states = await list("read_states", "userId", me);
-      const state = states.documents.find((document) => document.conversationId === convo.$id);
+      const since = String(input.since || "");
+      const sinceTime = since ? Date.parse(since) : NaN;
+      const isDelta = Number.isFinite(sinceTime);
+      const messageParams = new URLSearchParams({ limit: isDelta ? "100" : String(conversationMessageLimit) });
+      messageParams.append("queries[]", queryEqual("conversationId", convo.$id));
+      if (isDelta) {
+        messageParams.append("queries[]", JSON.stringify({ method: "greaterThan", attribute: "createdAt", values: [new Date(Math.max(0, sinceTime - 2_000)).toISOString()] }));
+      }
+      messageParams.append("queries[]", JSON.stringify({ method: isDelta ? "orderAsc" : "orderDesc", attribute: "createdAt" }));
+      const result = await dbRequest<List>(`${collection("messages")}?${messageParams.toString()}`);
+      const visibleMessages = result.rows.filter((m) => !(m.deletedFor as string[] | undefined)?.includes(me));
+      const recentMessages = isDelta ? visibleMessages : visibleMessages.slice(0, conversationMessageLimit).reverse();
+      const usernames = new Map<string, string>();
+      if (convo.kind === "private") {
+        const senderIds = [...new Set(recentMessages.map((message) => String(message.senderId)))];
+        const senderProfiles = await Promise.all(senderIds.map(async (senderId) => [senderId, await profile(senderId)] as const));
+        for (const [senderId, senderProfile] of senderProfiles) usernames.set(senderId, String(senderProfile?.username || "friend"));
+      }
+      const resolvedMessages = recentMessages.map(({ senderId, ...message }) => ({
+        ...message, isMine: senderId === me,
+        ...(convo.kind === "private" ? { senderUsername: usernames.get(String(senderId)) || "friend" } : {})
+      }));
+      const states = await list("read_states", "conversationId", convo.$id);
+      const state = states.documents.find((document) => document.userId === me);
       const readAt = new Date().toISOString();
       if (state) await update("read_states", state.$id, { readAt });
       else await create("read_states", { userId: me, conversationId: convo.$id, readAt });
@@ -340,14 +412,22 @@ export async function POST(request: NextRequest) {
       const conversationId = String(input.conversationId || "");
       const conversation = await authorizedConversation(conversationId, me);
       const body = String(input.body || "").trim();
+      const messageId = input.clientMessageId === undefined ? documentId() : String(input.clientMessageId);
       if (!body || body.length > 2000) throw new Error("Messages must be between 1 and 2,000 characters.");
-      const all = await list("messages", "senderId", me);
-      const recent = all.documents.filter((m) => Date.now() - Date.parse(String(m.createdAt)) < 60_000);
-      if (recent.length >= 20) throw new Error("Slow down for a moment before sending another message.");
-      const message = await create("messages", { conversationId, senderId: me, body, createdAt: new Date().toISOString() });
+      if (!validId(messageId)) throw new Error("Choose a valid message ID.");
+      const recentParams = new URLSearchParams({ limit: "20" });
+      recentParams.append("queries[]", queryEqual("senderId", me));
+      recentParams.append("queries[]", JSON.stringify({ method: "greaterThan", attribute: "createdAt", values: [new Date(Date.now() - 60_000).toISOString()] }));
+      const recent = await dbRequest<List>(`${collection("messages")}?${recentParams.toString()}`);
+      if (recent.rows.length >= 20) throw new Error("Slow down for a moment before sending another message.");
+      const message = await create("messages", { conversationId, senderId: me, body, createdAt: new Date().toISOString() }, messageId);
       const { senderId, ...anonymous } = message;
-      return NextResponse.json({ message: { ...anonymous, isMine: senderId === me,
-        ...(conversation.kind === "private" ? { senderUsername: (await profile(me))?.username || "friend" } : {}) } });
+      return NextResponse.json({
+        message: {
+          ...anonymous, isMine: senderId === me,
+          ...(conversation.kind === "private" ? { senderUsername: (await profile(me))?.username || "friend" } : {})
+        }
+      });
     }
     if (action === "block") {
       const to = String(input.userId || "");

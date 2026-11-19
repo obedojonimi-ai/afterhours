@@ -2,22 +2,65 @@
 
 import { CSSProperties, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./icons";
+import { PwaInstall } from "./pwa";
 
 type Person = { userId: string; username: string };
-type Conversation = { $id: string; kind: "private" | "group"; title?: string; ownerId?: string; preview?: string; lastMessageMine?: boolean; lastMessageAt?: string; unreadCount: number };
-type Message = { $id: string; body: string; createdAt: string; isMine: boolean; senderUsername?: string };
+type Conversation = { $id: string; kind: "private" | "group"; title?: string; ownerId?: string; preview?: string; lastMessageMine?: boolean; lastMessageAt?: string; unreadCount: number; recentMessages?: Message[] };
+type Message = { $id: string; body: string; createdAt: string; isMine: boolean; senderUsername?: string; pending?: boolean };
 type Invite = { $id: string; conversationId: string; from: string; to: string };
 type Profile = { userId: string; username: string; themeMode?: "light" | "dark"; accentColor?: string; avatarImage?: string; chatBackground?: string };
-type Data = { user: { id: string; email: string; name: string }; profile: Profile | null; friends: { $id: string; from: string; to: string }[]; requests: { $id: string; from: string }[]; invitations: Invite[]; conversations: Conversation[] };
+type Data = { user: { id: string; email: string; name: string }; profile: Profile | null; friends: { $id: string; from: string; to: string }[]; friendUsernames?: Record<string, string>; requests: { $id: string; from: string }[]; invitations: Invite[]; conversations: Conversation[] };
+type DialogState =
+  | { kind: "confirm"; title: string; message: string; confirmLabel: string; destructive?: boolean }
+  | { kind: "text"; title: string; message: string; inputLabel: string; placeholder: string; confirmLabel: string; maxLength: number };
+type DialogResult = boolean | string | null;
 
 const endpoint = process.env.NEXT_PUBLIC_APPWRITE_ENDPOINT?.replace(/\/$/, "");
 const project = process.env.NEXT_PUBLIC_APPWRITE_PROJECT_ID;
 const accentColors = ["#ec4899", "#8b5cf6", "#06b6d4", "#22c55e", "#f97316", "#ef4444"];
 const mediaUrl = (fileId?: string) => fileId ? `/api/media?file=${encodeURIComponent(fileId)}` : undefined;
+const cachePrefix = "afterhours:";
+const messageCacheLimit = 30;
+const bootstrapCacheKey = `${cachePrefix}bootstrap:v1`;
+const bootstrapCacheTimeKey = `${cachePrefix}bootstrap-time:v1`;
+const bootstrapCacheTtl = 5 * 60_000;
+const messageCacheKey = (userId: string, conversationId: string) => `${cachePrefix}messages:v1:${userId}:${conversationId}`;
 const navItems = ["Chats", "Friends", "Groups", "Invitations", "Profile"] as const;
 type Section = (typeof navItems)[number];
 const mobileNavItems = navItems;
 const icons: Record<Section, IconName> = { Chats: "chat", Friends: "friends", Groups: "groups", Invitations: "invitations", Profile: "profile" };
+
+function readLocalCache<T>(key: string): T | null {
+  try {
+    const value = window.localStorage.getItem(key);
+    return value ? JSON.parse(value) as T : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalCache(key: string, value: unknown) {
+  try { window.localStorage.setItem(key, JSON.stringify(value)); } catch { /* Storage may be disabled or full. */ }
+}
+
+function clearLocalCache() {
+  try {
+    for (let index = window.localStorage.length - 1; index >= 0; index--) {
+      const key = window.localStorage.key(index);
+      if (key?.startsWith(cachePrefix)) window.localStorage.removeItem(key);
+    }
+  } catch { /* Storage may be disabled. */ }
+}
+
+function clearOtherMessageCaches(userId: string) {
+  const activePrefix = `${cachePrefix}messages:v1:${userId}:`;
+  try {
+    for (let index = window.localStorage.length - 1; index >= 0; index--) {
+      const key = window.localStorage.key(index);
+      if (key?.startsWith(`${cachePrefix}messages:v1:`) && !key.startsWith(activePrefix)) window.localStorage.removeItem(key);
+    }
+  } catch { /* Storage may be disabled. */ }
+}
 
 async function appwrite(path: string, method = "GET", body?: unknown) {
   if (!endpoint || !project) throw new Error("Add your Appwrite endpoint and project ID to .env.local, then restart the app.");
@@ -69,7 +112,6 @@ export default function ChatApp() {
   const [data, setData] = useState<Data | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [sendingMessage, setSendingMessage] = useState(false);
   const [section, setSection] = useState<Section>("Chats");
   const [selected, setSelected] = useState<Conversation | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -83,6 +125,8 @@ export default function ChatApp() {
   const [authMode, setAuthMode] = useState<"login" | "signup" | "recover" | "reset">("login");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [dialog, setDialog] = useState<DialogState | null>(null);
+  const [dialogValue, setDialogValue] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [name, setName] = useState("");
@@ -94,9 +138,13 @@ export default function ChatApp() {
   const composerInputRef = useRef<HTMLInputElement>(null);
   const stickToBottomRef = useRef(true);
   const knownMessageIdsRef = useRef(new Set<string>());
+  const recentlySentMessagesRef = useRef(new Map<string, { conversationId: string; message: Message; expiresAt: number }>());
+  const locallyDeletedMessageIdsRef = useRef(new Set<string>());
   const accountGenerationRef = useRef(0);
   const activeAccountIdRef = useRef<string | null>(null);
   const selectedConversationIdRef = useRef<string | null>(null);
+  const appearanceMutationRef = useRef(0);
+  const dialogResolverRef = useRef<((result: DialogResult) => void) | null>(null);
 
   const scrollMessagesToLatest = useCallback((behavior: ScrollBehavior = "instant") => {
     const area = messagesAreaRef.current;
@@ -111,13 +159,32 @@ export default function ChatApp() {
     setShowJumpToLatest(!atBottom);
   }
 
-  const applyMessages = useCallback((nextMessages: Message[], animateNew = true) => {
-    const newIds = nextMessages.filter((message) => !knownMessageIdsRef.current.has(message.$id)).map((message) => message.$id);
+  const applyMessages = useCallback((nextMessages: Message[], animateNew = true, mergeExisting = false) => {
+    const serverIds = new Set(nextMessages.map((message) => message.$id));
+    const mergedMessages = [...nextMessages];
+    for (const [id, entry] of recentlySentMessagesRef.current) {
+      if (serverIds.has(id) || entry.expiresAt <= Date.now()) {
+        recentlySentMessagesRef.current.delete(id);
+      } else if (entry.conversationId === selectedConversationIdRef.current) {
+        mergedMessages.push(entry.message);
+      }
+    }
+    const resolvedMessages = [...new Map(mergedMessages.map((message) => [message.$id, message])).values()]
+      .filter((message) => !locallyDeletedMessageIdsRef.current.has(message.$id))
+      .sort((first, second) => Date.parse(first.createdAt) - Date.parse(second.createdAt))
+      .slice(-messageCacheLimit);
+    const newIds = resolvedMessages.filter((message) => !knownMessageIdsRef.current.has(message.$id)).map((message) => message.$id);
     for (const id of newIds) knownMessageIdsRef.current.add(id);
     if (animateNew && newIds.length > 0) {
       setAnimatedMessageIds((current) => new Set([...current, ...newIds].slice(-100)));
     }
-    setMessages(nextMessages);
+    setMessages((current) => {
+      if (!mergeExisting) return resolvedMessages;
+      return [...new Map([...current, ...resolvedMessages].map((message) => [message.$id, message])).values()]
+        .filter((message) => !locallyDeletedMessageIdsRef.current.has(message.$id))
+        .sort((first, second) => Date.parse(first.createdAt) - Date.parse(second.createdAt))
+        .slice(-messageCacheLimit);
+    });
     if (!stickToBottomRef.current) setShowJumpToLatest(true);
   }, []);
 
@@ -139,10 +206,29 @@ export default function ChatApp() {
     setError("");
     setNotice("");
   }, []);
+  const requestConfirmation = useCallback((options: Extract<DialogState, { kind: "confirm" }>) => new Promise<boolean>((resolve) => {
+    dialogResolverRef.current = (result) => resolve(result === true);
+    setDialog(options);
+  }), []);
+  const requestText = useCallback((options: Extract<DialogState, { kind: "text" }>) => new Promise<string | null>((resolve) => {
+    dialogResolverRef.current = (result) => resolve(typeof result === "string" ? result : null);
+    setDialogValue("");
+    setDialog(options);
+  }), []);
+  const resolveDialog = useCallback((result: DialogResult) => {
+    const resolve = dialogResolverRef.current;
+    dialogResolverRef.current = null;
+    setDialog(null);
+    resolve?.(result);
+  }, []);
   const api = useCallback(async (action: string, extra: Record<string, unknown> = {}) => {
     const response = await fetch("/api/data", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, ...extra }) });
     const result = await response.json();
-    if (!response.ok) throw new Error(result.error || "Something went wrong.");
+    if (!response.ok) {
+      const error = new Error(result.error || "Something went wrong.") as Error & { status?: number };
+      error.status = response.status;
+      throw error;
+    }
     return result;
   }, []);
 
@@ -160,6 +246,11 @@ export default function ChatApp() {
     }
     const next = await api("bootstrap") as Data;
     if (generation !== accountGenerationRef.current) return;
+    clearOtherMessageCaches(next.user.id);
+    for (const conversation of next.conversations) {
+      if (conversation.recentMessages) writeLocalCache(messageCacheKey(next.user.id, conversation.$id), conversation.recentMessages);
+    }
+    writeLocalCache(bootstrapCacheTimeKey, Date.now());
     activeAccountIdRef.current = next.user.id;
     setData(next);
     setUsername(next.profile?.username || "");
@@ -175,11 +266,36 @@ export default function ChatApp() {
       return () => window.cancelAnimationFrame(frame);
     }
     let active = true;
-    // Initial session check; state updates happen after the network request settles.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    void refresh().catch(() => { if (active) setData(null); }).finally(() => { if (active) setLoading(false); });
+    const cached = readLocalCache<Data>(bootstrapCacheKey);
+    const cachedAt = readLocalCache<number>(bootstrapCacheTimeKey) || 0;
+    const cacheAge = Date.now() - cachedAt;
+    const cacheIsFresh = !!cached?.user?.id && cacheAge >= 0 && cacheAge < bootstrapCacheTtl;
+    if (cached?.user?.id) {
+      activeAccountIdRef.current = cached.user.id;
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setData(cached);
+      setUsername(cached.profile?.username || "");
+      if (!cached.profile) setSection("Profile");
+      setLoading(false);
+    }
+    if (cacheIsFresh) return () => { active = false; };
+    void refresh().catch((cause) => {
+      if (!active) return;
+      const failure = cause as Error & { status?: number };
+      if (failure.status === 401 || /session|sign in/i.test(failure.message)) {
+        setData(null);
+        activeAccountIdRef.current = null;
+        clearLocalCache();
+      } else if (!cached) {
+        setData(null);
+      }
+    }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [refresh]);
+
+  useEffect(() => {
+    if (data) writeLocalCache(bootstrapCacheKey, data);
+  }, [data]);
 
   useEffect(() => {
     if (!data) return;
@@ -207,6 +323,13 @@ export default function ChatApp() {
     knownMessageIdsRef.current.clear();
     setAnimatedMessageIds(new Set());
     setSelected(conversation);
+    const userId = activeAccountIdRef.current;
+    const cachedMessages = userId ? readLocalCache<Message[]>(messageCacheKey(userId, conversation.$id)) : null;
+    const snapshot = cachedMessages ?? conversation.recentMessages ?? null;
+    if (snapshot !== null) {
+      applyMessages(snapshot, false);
+      return;
+    }
     setMessages([]);
     try {
       const result = await api("messages", { conversationId: conversation.$id });
@@ -218,6 +341,12 @@ export default function ChatApp() {
   }, [api, applyMessages]);
 
   useEffect(() => {
+    const userId = activeAccountIdRef.current;
+    if (!selected || !userId) return;
+    writeLocalCache(messageCacheKey(userId, selected.$id), messages.filter((message) => !message.pending && !message.$id.startsWith("local-")).slice(-messageCacheLimit));
+  }, [messages, selected]);
+
+  useEffect(() => {
     if (!selected) return;
     if (stickToBottomRef.current) scrollMessagesToLatest();
   }, [messages, selected, scrollMessagesToLatest]);
@@ -226,19 +355,39 @@ export default function ChatApp() {
     if (!selected) return;
     const generation = accountGenerationRef.current;
     const conversationId = selected.$id;
-    const timer = window.setInterval(() => api("messages", { conversationId }).then((r) => {
-      if (generation === accountGenerationRef.current && selectedConversationIdRef.current === conversationId) applyMessages(r.messages);
-    }).catch(() => {}), 4000);
-    return () => window.clearInterval(timer);
+    const userId = activeAccountIdRef.current;
+    const cacheKey = userId ? messageCacheKey(userId, conversationId) : null;
+    const poll = () => {
+      if (document.visibilityState !== "visible" || !navigator.onLine) return;
+      const cached = cacheKey ? readLocalCache<Message[]>(cacheKey) : null;
+      const since = cached?.at(-1)?.createdAt;
+      void api("messages", { conversationId, ...(since ? { since } : {}) }).then((r) => {
+        if (generation === accountGenerationRef.current && selectedConversationIdRef.current === conversationId) applyMessages(r.messages, true, true);
+      }).catch(() => { });
+    };
+    const onVisibilityChange = () => { if (document.visibilityState === "visible") poll(); };
+    const timer = window.setInterval(poll, 60_000);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [selected, api, applyMessages]);
 
   useEffect(() => {
     if (!data) return;
-    const renew = () => { void fetch("/api/session", { method: "PATCH" }); };
+    const renew = () => {
+      const cachedAt = readLocalCache<number>(bootstrapCacheTimeKey) || 0;
+      if (Date.now() - cachedAt >= bootstrapCacheTtl) {
+        void refresh().catch(() => { });
+      } else {
+        void fetch("/api/session", { method: "PATCH" });
+      }
+    };
     const timer = window.setInterval(renew, 10 * 60 * 1000);
     window.addEventListener("focus", renew);
     return () => { window.clearInterval(timer); window.removeEventListener("focus", renew); };
-  }, [data]);
+  }, [data, refresh]);
 
   const act = async (fn: () => Promise<unknown>, success?: string) => {
     const generation = accountGenerationRef.current;
@@ -262,6 +411,8 @@ export default function ChatApp() {
     selectedConversationIdRef.current = null;
     clearFeedback();
     knownMessageIdsRef.current.clear();
+    recentlySentMessagesRef.current.clear();
+    locallyDeletedMessageIdsRef.current.clear();
     setAnimatedMessageIds(new Set());
     setSelected(null);
     setMessages([]);
@@ -272,7 +423,6 @@ export default function ChatApp() {
     setInboxQuery("");
     setInboxFilter("all");
     setDeletingMessageId("");
-    setSendingMessage(false);
     setEmail("");
     setPassword("");
     setName("");
@@ -293,16 +443,31 @@ export default function ChatApp() {
 
   async function deleteMessageForMe(message: Message) {
     if (!selected || deletingMessageId) return;
+    const conversationId = selected.$id;
     const generation = accountGenerationRef.current;
     setDeletingMessageId(message.$id);
     clearFeedback();
+    locallyDeletedMessageIdsRef.current.add(message.$id);
+    window.setTimeout(() => locallyDeletedMessageIdsRef.current.delete(message.$id), 30_000);
+    setMessages((current) => current.filter((item) => item.$id !== message.$id));
+    const userId = activeAccountIdRef.current;
+    if (userId) {
+      const key = messageCacheKey(userId, conversationId);
+      writeLocalCache(key, (readLocalCache<Message[]>(key) || []).filter((item) => item.$id !== message.$id));
+    }
     try {
       await api("delete-message-for-me", { messageId: message.$id });
       if (generation !== accountGenerationRef.current) return;
-      setMessages((current) => current.filter((item) => item.$id !== message.$id));
       setNotice("Message removed from your chat.");
     } catch (e) {
-      if (generation === accountGenerationRef.current) setError(e instanceof Error ? e.message : "Couldn't remove that message.");
+      if (generation === accountGenerationRef.current) {
+        locallyDeletedMessageIdsRef.current.delete(message.$id);
+        if (selectedConversationIdRef.current === conversationId) {
+          setMessages((current) => [...current, message]
+            .sort((first, second) => Date.parse(first.createdAt) - Date.parse(second.createdAt)).slice(-messageCacheLimit));
+        }
+        setError(e instanceof Error ? e.message : "Couldn't remove that message.");
+      }
     } finally {
       if (generation === accountGenerationRef.current) setDeletingMessageId("");
     }
@@ -330,7 +495,26 @@ export default function ChatApp() {
   }
 
   function updateAppearance(appearance: Partial<Pick<Profile, "themeMode" | "accentColor" | "chatBackground" | "avatarImage">>) {
-    void act(() => api("update-preferences", appearance), "Your vibe is saved.");
+    const generation = accountGenerationRef.current;
+    const mutation = ++appearanceMutationRef.current;
+    const previous = data?.profile;
+    if (!previous) return;
+    const keys = Object.keys(appearance) as (keyof typeof appearance)[];
+    clearFeedback();
+    setData((current) => current?.profile ? { ...current, profile: { ...current.profile, ...appearance } } : current);
+    void api("update-preferences", appearance).then(() => {
+      if (generation === accountGenerationRef.current && mutation === appearanceMutationRef.current) setNotice("Your vibe is saved.");
+    }).catch((cause) => {
+      if (generation !== accountGenerationRef.current || mutation !== appearanceMutationRef.current) return;
+      setData((current) => {
+        if (!current?.profile) return current;
+        const rollback = Object.fromEntries(keys
+          .filter((key) => current.profile?.[key] === appearance[key])
+          .map((key) => [key, previous[key]])) as Partial<Profile>;
+        return { ...current, profile: { ...current.profile, ...rollback } };
+      });
+      setError(cause instanceof Error ? cause.message : "Couldn't save that appearance setting.");
+    });
   }
 
   async function authenticate(event: FormEvent) {
@@ -365,33 +549,59 @@ export default function ChatApp() {
   }
 
   async function sendMessage(event: FormEvent) {
-    event.preventDefault(); if (!selected || !draft.trim() || sendingMessage) return;
+    event.preventDefault(); if (!selected || !draft.trim()) return;
     const conversation = selected;
     const generation = accountGenerationRef.current;
     const body = draft.trim();
+    const optimisticId = crypto.randomUUID().replaceAll("-", "").slice(0, 32);
+    const optimisticMessage: Message = { $id: optimisticId, body, createdAt: new Date().toISOString(), isMine: true, senderUsername: data?.profile?.username, pending: true };
+    recentlySentMessagesRef.current.set(optimisticId, {
+      conversationId: conversation.$id,
+      message: optimisticMessage,
+      expiresAt: Date.now() + 30_000,
+    });
     setDraft("");
     setError("");
-    setSendingMessage(true);
+    stickToBottomRef.current = true;
+    setShowJumpToLatest(false);
+    setAnimatedMessageIds((current) => new Set([...current, optimisticId].slice(-100)));
+    setMessages((current) => [...current, optimisticMessage]);
+    window.requestAnimationFrame(() => scrollMessagesToLatest("smooth"));
     try {
-      const result = await api("send-message", { conversationId: conversation.$id, body }) as { message: Message };
+      const result = await api("send-message", { conversationId: conversation.$id, body, clientMessageId: optimisticId }) as { message: Message };
       if (generation !== accountGenerationRef.current) return;
-      stickToBottomRef.current = true;
-      setShowJumpToLatest(false);
+      recentlySentMessagesRef.current.delete(optimisticId);
       knownMessageIdsRef.current.add(result.message.$id);
-      setAnimatedMessageIds((current) => new Set([...current, result.message.$id].slice(-100)));
-      if (!stickToBottomRef.current) setShowJumpToLatest(true);
-      setMessages((current) => current.some((message) => message.$id === result.message.$id) ? current : [...current, result.message]);
-      window.requestAnimationFrame(() => scrollMessagesToLatest("smooth"));
-      void api("messages", { conversationId: conversation.$id }).then((r) => {
-        if (generation === accountGenerationRef.current && selectedConversationIdRef.current === conversation.$id) applyMessages(r.messages);
+      recentlySentMessagesRef.current.set(result.message.$id, {
+        conversationId: conversation.$id,
+        message: result.message,
+        expiresAt: Date.now() + 30_000,
       });
+      setData((current) => current ? {
+        ...current,
+        conversations: current.conversations.map((item) => item.$id === conversation.$id
+          ? { ...item, preview: body.slice(0, 90), lastMessageMine: true, lastMessageAt: result.message.createdAt, unreadCount: 0 }
+          : item),
+      } : current);
+      if (selectedConversationIdRef.current === conversation.$id) {
+        setMessages((current) => [...current.filter((message) => message.$id !== optimisticId && message.$id !== result.message.$id), result.message]
+          .sort((first, second) => Date.parse(first.createdAt) - Date.parse(second.createdAt)).slice(-messageCacheLimit));
+        setAnimatedMessageIds((current) => new Set([...current, result.message.$id].slice(-100)));
+        window.requestAnimationFrame(() => scrollMessagesToLatest("smooth"));
+      }
+      if (activeAccountIdRef.current) {
+        const key = messageCacheKey(activeAccountIdRef.current, conversation.$id);
+        const cached = readLocalCache<Message[]>(key) || [];
+        writeLocalCache(key, [...cached.filter((message) => message.$id !== result.message.$id), result.message].slice(-messageCacheLimit));
+      }
     } catch (e) {
       if (generation === accountGenerationRef.current) {
+        recentlySentMessagesRef.current.delete(optimisticId);
+        if (selectedConversationIdRef.current === conversation.$id) setMessages((current) => current.filter((message) => message.$id !== optimisticId));
         setError(e instanceof Error ? e.message : "Message failed.");
         setDraft((current) => current || body);
       }
     } finally {
-      if (generation === accountGenerationRef.current) setSendingMessage(false);
       if (generation === accountGenerationRef.current && selectedConversationIdRef.current === conversation.$id) {
         window.requestAnimationFrame(() => window.requestAnimationFrame(() => composerInputRef.current?.focus({ preventScroll: true })));
       }
@@ -399,7 +609,15 @@ export default function ChatApp() {
   }
 
   async function leaveSelectedGroup() {
-    if (!selected || selected.kind !== "group" || !confirm("Leave this group? You’ll lose access to its conversations.")) return;
+    if (!selected || selected.kind !== "group") return;
+    const confirmed = await requestConfirmation({
+      kind: "confirm",
+      title: "Leave this group?",
+      message: "You’ll lose access to this group’s conversations.",
+      confirmLabel: "Leave group",
+      destructive: true,
+    });
+    if (!confirmed) return;
     await act(async () => {
       await api("leave-group", { conversationId: selected.$id });
       setSelected(null);
@@ -409,12 +627,70 @@ export default function ChatApp() {
 
   async function disbandSelectedGroup() {
     if (!selected || selected.kind !== "group" || selected.ownerId !== data?.user.id) return;
-    if (!confirm(`Disband “${selected.title || "this group"}” for everyone? Its group messages and invitations will be deleted.`)) return;
+    const confirmed = await requestConfirmation({
+      kind: "confirm",
+      title: `Disband ${selected.title || "this group"}?`,
+      message: "This removes the group, its messages, and its invitations for everyone.",
+      confirmLabel: "Disband group",
+      destructive: true,
+    });
+    if (!confirmed) return;
     await act(async () => {
       await api("disband-group", { conversationId: selected.$id });
       setSelected(null);
       setMessages([]);
     }, "Group disbanded.");
+  }
+
+  async function blockFriend(userId: string) {
+    const confirmed = await requestConfirmation({
+      kind: "confirm",
+      title: "Block this person?",
+      message: "Your private chat access with this person will be revoked.",
+      confirmLabel: "Block person",
+      destructive: true,
+    });
+    if (confirmed) await act(() => api("block", { userId }), "This person is blocked.");
+  }
+
+  async function inviteIntoSelectedGroup() {
+    const conversation = selected;
+    if (!conversation || conversation.kind !== "group") return;
+    const term = await requestText({
+      kind: "text",
+      title: "Invite someone",
+      message: "Enter their username or platform UID.",
+      inputLabel: "Username or platform UID",
+      placeholder: "Username or UID",
+      confirmLabel: "Find person",
+      maxLength: 80,
+    });
+    if (!term?.trim()) return;
+    const generation = accountGenerationRef.current;
+    try {
+      const result = await api("search", { term: term.trim() });
+      if (generation !== accountGenerationRef.current) return;
+      const person = result.results?.[0];
+      if (!person) throw new Error("No user found. Search by their exact username or UID.");
+      await act(() => api("invite-group", { conversationId: conversation.$id, userId: person.userId }), "Invite sent.");
+    } catch (cause) {
+      if (generation === accountGenerationRef.current) setError(cause instanceof Error ? cause.message : "Couldn’t send the invite.");
+    }
+  }
+
+  async function reportConversation() {
+    const conversation = selected;
+    if (!conversation) return;
+    const reason = await requestText({
+      kind: "text",
+      title: "Report conversation",
+      message: "Tell us what happened. Reports are reviewed privately.",
+      inputLabel: "Reason for report",
+      placeholder: "Describe what happened",
+      confirmLabel: "Send report",
+      maxLength: 500,
+    });
+    if (reason?.trim()) await act(() => api("report", { conversationId: conversation.$id, reason: reason.trim() }), "Report submitted.");
   }
 
   const friends = useMemo(() => (data?.friends || []).map((edge) => edge.from === data?.user.id ? edge.to : edge.from), [data]);
@@ -433,12 +709,12 @@ export default function ChatApp() {
     Invitations: "Requests and group invitations.",
     Profile: "Manage your account and appearance.",
   };
-  if (loading) return <div className="splash"><div className="brand-mark">a</div><div className="loader"/><span>Opening your quiet space</span></div>;
+  if (loading) return <div className="splash"><div className="brand-mark">a</div><div className="loader" /><span>Opening your quiet space</span></div>;
   if (!data) return <main className="auth-shell">
-    <FeedbackToast error={error} notice={notice} onDismiss={clearFeedback}/>
+    <FeedbackToast error={error} notice={notice} onDismiss={clearFeedback} />
     <div className="auth-card">
       <div className="brand-lockup"><div className="brand-mark">a</div><span>afterhours</span></div>
-      <div className="auth-copy"><div className="eyebrow"><i/> A quieter kind of connection</div><h1>{authMode === "signup" ? "Find your people." : authMode === "recover" || authMode === "reset" ? "Back to your space." : "Say what you\nneed to say."}</h1><p>Real conversations. No names attached.</p></div>
+      <div className="auth-copy"><div className="eyebrow"><i /> A quieter kind of connection</div><h1>{authMode === "signup" ? "Find your people." : authMode === "recover" || authMode === "reset" ? "Back to your space." : "Say what you\nneed to say."}</h1><p>Real conversations. No names attached.</p></div>
       <form className="auth-form" onSubmit={authenticate}>
         {authMode === "signup" && <label>Your name <input value={name} onChange={(e) => setName(e.target.value)} placeholder="What should we call you?" autoComplete="name" /></label>}
         {authMode === "signup" && <label>Username <input required minLength={3} maxLength={20} pattern="[A-Za-z0-9_]{3,20}" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="e.g. nightowl_7" autoComplete="username" /></label>}
@@ -452,85 +728,73 @@ export default function ChatApp() {
       <div className="auth-footer">{authMode === "login" ? <>New here? <button onClick={() => { setAuthMode("signup"); setError(""); }}>Create an account</button></> : <button onClick={() => { setAuthMode("login"); setError(""); }}>← Back to sign in</button>}</div>
       <p className="privacy-line">Your identity stays yours. Messages never show who sent them.</p>
     </div>
+    <PwaInstall visible />
   </main>;
 
   return <main className="app-shell">
     <aside className="sidebar">
       <div className="brand-lockup"><div className="brand-mark">a</div><span>afterhours</span></div>
-      <div className="workspace-label">YOUR CORNER <span className="live-dot"/></div>
-      <nav>{navItems.map((item) => <button key={item} className={`nav-item ${section === item ? "active" : ""}`} onClick={() => { setSection(item); if (item !== "Chats") setSelected(null); }}><span className="nav-icon"><Icon name={icons[item]} size={19}/></span>{item}{item === "Invitations" && ((data.requests.length + data.invitations.length) > 0) && <small>{data.requests.length + data.invitations.length}</small>}</button>)}</nav>
-      <div className="sidebar-bottom"><div className="trust-card"><span className="trust-icon"><Icon name="shield" size={17}/></span><div><b>Your words stay yours.</b><p>Chats are anonymous by design.</p></div></div><button className="user-menu" onClick={() => setSection("Profile")}><Avatar className="avatar self" image={data.profile?.avatarImage} fallback={data.profile?.username?.slice(0, 1).toUpperCase() || "?"}/><div className="user-label"><b>{data.profile ? `@${data.profile.username}` : "Finish profile"}</b><span>Private account</span></div><span className="more"><Icon name="more" size={19}/></span></button><button className="subtle-btn sidebar-signout" onClick={() => void signOut()}><Icon name="logout" size={16}/> Sign out</button></div>
+      <div className="workspace-label">YOUR CORNER <span className="live-dot" /></div>
+      <nav>{navItems.map((item) => <button key={item} className={`nav-item ${section === item ? "active" : ""}`} onClick={() => { setSection(item); if (item !== "Chats") setSelected(null); }}><span className="nav-icon"><Icon name={icons[item]} size={19} /></span>{item}{item === "Invitations" && ((data.requests.length + data.invitations.length) > 0) && <small>{data.requests.length + data.invitations.length}</small>}</button>)}</nav>
+      <div className="sidebar-bottom"><div className="trust-card"><span className="trust-icon"><Icon name="shield" size={17} /></span><div><b>Your words stay yours.</b><p>Chats are anonymous by design.</p></div></div><button className="user-menu" onClick={() => setSection("Profile")}><Avatar className="avatar self" image={data.profile?.avatarImage} fallback={data.profile?.username?.slice(0, 1).toUpperCase() || "?"} /><div className="user-label"><b>{data.profile ? `@${data.profile.username}` : "Finish profile"}</b><span>Private account</span></div><span className="more"><Icon name="more" size={19} /></span></button><button className="subtle-btn sidebar-signout" onClick={() => void signOut()}><Icon name="logout" size={16} /> Sign out</button></div>
     </aside>
     <section className="main-area">
-      <FeedbackToast error={error} notice={notice} onDismiss={clearFeedback}/>
-      <header className="topbar"><div className="mobile-brand"><div className="brand-mark">a</div><span>afterhours</span></div><div className="top-context"><span className="status-pip"/> Private conversations</div><button className="top-avatar" aria-label="Open profile" onClick={() => setSection("Profile")}><Avatar className="top-avatar-image" image={data.profile?.avatarImage} fallback={data.profile?.username?.slice(0,1).toUpperCase() || "?"}/></button></header>
+      <FeedbackToast error={error} notice={notice} onDismiss={clearFeedback} />
+      <header className="topbar"><div className="mobile-brand"><div className="brand-mark">a</div><span>afterhours</span></div><div className="top-context"><span className="status-pip" /> Private conversations</div><button className="top-avatar" aria-label="Open profile" onClick={() => setSection("Profile")}><Avatar className="top-avatar-image" image={data.profile?.avatarImage} fallback={data.profile?.username?.slice(0, 1).toUpperCase() || "?"} /></button></header>
       <div className="content-grid">
         <section className={`list-pane ${selected ? "mobile-hidden" : ""}`}>
-          <div className="page-heading"><div><div className="eyebrow">HEY{data.profile ? `, @${data.profile.username}` : " THERE"} <i/></div><h1>{sectionTitle[section]}</h1><p>{sectionCopy[section]}</p></div><span className="date-chip">ANON BY DEFAULT</span></div>
-            {section === "Profile" ? <div className="profile-settings">
-              {data.profile && <section className="appearance-panel rounded-3xl p-5 transition-all duration-300 motion-safe:hover:-translate-y-1">
-                <div className="appearance-heading"><span className="appearance-kicker"><Icon name="spark" size={15}/> YOUR SPACE, YOUR RULES</span><h2>Make it feel like you.</h2><p>Switch the vibe any time. Your look follows your account.</p></div>
-                <div className="setting-row"><div><b>Color mode</b><span>Choose light or late-night</span></div><div className="mode-switch"><button type="button" aria-pressed={data.profile.themeMode !== "dark"} className={data.profile.themeMode !== "dark" ? "active" : ""} onClick={() => updateAppearance({ themeMode: "light" })}><Icon name="sun" size={17}/> Light</button><button type="button" aria-pressed={data.profile.themeMode === "dark"} className={data.profile.themeMode === "dark" ? "active" : ""} onClick={() => updateAppearance({ themeMode: "dark" })}><Icon name="moon" size={17}/> Dark</button></div></div>
-                <div className="setting-row accent-setting"><div><b>Pick your accent</b><span>Every detail gets your color</span></div><div className="accent-options">{accentColors.map((color) => <button key={color} type="button" className={`accent-swatch ${data.profile?.accentColor === color ? "active" : ""}`} style={{ "--swatch": color } as CSSProperties} aria-label={`Set accent color ${color}`} aria-pressed={data.profile?.accentColor === color} onClick={() => updateAppearance({ accentColor: color })}/>)}
-                  <label className="color-picker" title="Choose any accent color"><input aria-label="Choose a custom accent color" type="color" value={data.profile.accentColor || accentColors[0]} onChange={(event) => updateAppearance({ accentColor: event.target.value })}/><Icon name="plus" size={16}/></label>
-                </div></div>
-                <div className="background-setting"><div><b>Chat wallpaper</b><span>Your photo sets the mood and picks a matching accent.</span></div>
-                  {data.profile.chatBackground && <div className="background-preview" style={{ backgroundImage: `url("${mediaUrl(data.profile.chatBackground)}")` }}><span><Icon name="image" size={15}/> YOUR CHAT VIBE</span></div>}
-                  <label className="upload-button background-upload"><Icon name="image" size={17}/><span>{data.profile.chatBackground ? "Change wallpaper" : "Choose a wallpaper"}</span><input type="file" accept="image/*" disabled={busy} onChange={(event) => { void saveImage(event.target.files?.[0], "chatBackground"); event.currentTarget.value = ""; }}/></label>
-                  {data.profile.chatBackground && <button className="remove-background" disabled={busy} onClick={() => updateAppearance({ chatBackground: "" })}><Icon name="trash" size={15}/> Remove</button>}
-                </div>
-              </section>}
-              <section className="profile-card">
-                <Avatar className="profile-avatar" image={data.profile?.avatarImage} fallback={data.profile?.username?.slice(0, 1).toUpperCase() || "✳"}/>
-                <h2>{data.profile ? `@${data.profile.username}` : "Choose your username"}</h2><p>{data.user.email}</p>
-                <label className="upload-button"><Icon name="camera" size={17}/><span>{data.profile?.avatarImage ? "Change profile photo" : "Add a profile photo"}</span><input type="file" accept="image/*" disabled={!data.profile || busy} onChange={(event) => { void saveImage(event.target.files?.[0], "avatarImage"); event.currentTarget.value = ""; }}/></label>
-                {data.profile?.avatarImage && <button className="remove-background remove-avatar" disabled={busy} onClick={() => updateAppearance({ avatarImage: "" })}><Icon name="trash" size={15}/> Remove photo</button>}
-                <div className="uid-row"><span>PLATFORM UID</span><code>{data.user.id}</code></div>
-                <form className="inline-form" onSubmit={(e) => { e.preventDefault(); act(() => api("create-profile", { username }), data.profile ? "Username updated." : "Your username is ready."); }}><input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="e.g. nightowl_7" minLength={3} maxLength={20} /><button className="primary-btn" disabled={busy}>{data.profile ? "Update username" : "Save username"}</button></form>
-              </section>
-              <button className="subtle-btn profile-signout" onClick={() => void signOut()}><Icon name="logout" size={16}/> Sign out</button>
-            </div> : <>
-            {section === "Chats" ? <div className="inbox-controls"><label className="inbox-search"><Icon name="search" size={18}/><input aria-label="Search your conversations" value={inboxQuery} onChange={(e) => setInboxQuery(e.target.value)} placeholder="Search conversations"/><kbd>⌘ K</kbd></label><div className="inbox-filters"><button className={inboxFilter === "all" ? "active" : ""} onClick={() => setInboxFilter("all")}>All chats</button><button className={inboxFilter === "unread" ? "active" : ""} onClick={() => setInboxFilter("unread")}>Unread{friendConvos.filter((c) => c.unreadCount > 0).length > 0 && <span>{friendConvos.filter((c) => c.unreadCount > 0).length}</span>}</button><button className="discover-link" onClick={() => setSection("Friends")}><Icon name="plus" size={16}/> Find friends</button></div><div className="section-title inbox-section-title">MESSAGES <span>{filteredConvos.length}</span></div></div> : <label className="search-wrap"><Icon name="search" size={18}/><input aria-label="Search by username or platform UID" value={term} onChange={(e) => setTerm(e.target.value)} placeholder="Find someone by @username or UID"/><kbd>⌘ K</kbd></label>}
+          <div className="page-heading"><div><div className="eyebrow">HEY{data.profile ? `, @${data.profile.username}` : " THERE"} <i /></div><h1>{sectionTitle[section]}</h1><p>{sectionCopy[section]}</p></div><span className="date-chip">ANON BY DEFAULT</span></div>
+          {section === "Profile" ? <div className="profile-settings">
+            {data.profile && <section className="appearance-panel rounded-3xl p-5 transition-all duration-300 motion-safe:hover:-translate-y-1">
+              <div className="appearance-heading"><span className="appearance-kicker"><Icon name="spark" size={15} /> YOUR SPACE, YOUR RULES</span><h2>Make it feel like you.</h2><p>Switch the vibe any time. Your look follows your account.</p></div>
+              <div className="setting-row"><div><b>Color mode</b><span>Choose light or late-night</span></div><div className="mode-switch"><button type="button" aria-pressed={data.profile.themeMode !== "dark"} className={data.profile.themeMode !== "dark" ? "active" : ""} onClick={() => updateAppearance({ themeMode: "light" })}><Icon name="sun" size={17} /> Light</button><button type="button" aria-pressed={data.profile.themeMode === "dark"} className={data.profile.themeMode === "dark" ? "active" : ""} onClick={() => updateAppearance({ themeMode: "dark" })}><Icon name="moon" size={17} /> Dark</button></div></div>
+              <div className="setting-row accent-setting"><div><b>Pick your accent</b><span>Every detail gets your color</span></div><div className="accent-options">{accentColors.map((color) => <button key={color} type="button" className={`accent-swatch ${data.profile?.accentColor === color ? "active" : ""}`} style={{ "--swatch": color } as CSSProperties} aria-label={`Set accent color ${color}`} aria-pressed={data.profile?.accentColor === color} onClick={() => updateAppearance({ accentColor: color })} />)}
+                <label className="color-picker" title="Choose any accent color"><input aria-label="Choose a custom accent color" type="color" value={data.profile.accentColor || accentColors[0]} onChange={(event) => updateAppearance({ accentColor: event.target.value })} /><Icon name="plus" size={16} /></label>
+              </div></div>
+              <div className="background-setting"><div><b>Chat wallpaper</b><span>Your photo sets the mood and picks a matching accent.</span></div>
+                {data.profile.chatBackground && <div className="background-preview" style={{ backgroundImage: `url("${mediaUrl(data.profile.chatBackground)}")` }}><span><Icon name="image" size={15} /> YOUR CHAT VIBE</span></div>}
+                <label className="upload-button background-upload"><Icon name="image" size={17} /><span>{data.profile.chatBackground ? "Change wallpaper" : "Choose a wallpaper"}</span><input type="file" accept="image/*" disabled={busy} onChange={(event) => { void saveImage(event.target.files?.[0], "chatBackground"); event.currentTarget.value = ""; }} /></label>
+                {data.profile.chatBackground && <button className="remove-background" disabled={busy} onClick={() => updateAppearance({ chatBackground: "" })}><Icon name="trash" size={15} /> Remove</button>}
+              </div>
+            </section>}
+            <PwaInstall visible />
+            <section className="profile-card">
+              <Avatar className="profile-avatar" image={data.profile?.avatarImage} fallback={data.profile?.username?.slice(0, 1).toUpperCase() || "✳"} />
+              <h2>{data.profile ? `@${data.profile.username}` : "Choose your username"}</h2><p>{data.user.email}</p>
+              <label className="upload-button"><Icon name="camera" size={17} /><span>{data.profile?.avatarImage ? "Change profile photo" : "Add a profile photo"}</span><input type="file" accept="image/*" disabled={!data.profile || busy} onChange={(event) => { void saveImage(event.target.files?.[0], "avatarImage"); event.currentTarget.value = ""; }} /></label>
+              {data.profile?.avatarImage && <button className="remove-background remove-avatar" disabled={busy} onClick={() => updateAppearance({ avatarImage: "" })}><Icon name="trash" size={15} /> Remove photo</button>}
+              <div className="uid-row"><span>PLATFORM UID</span><code>{data.user.id}</code></div>
+              <form className="inline-form" onSubmit={(e) => { e.preventDefault(); act(() => api("create-profile", { username }), data.profile ? "Username updated." : "Your username is ready."); }}><input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="e.g. nightowl_7" minLength={3} maxLength={20} /><button className="primary-btn" disabled={busy}>{data.profile ? "Update username" : "Save username"}</button></form>
+            </section>
+            <button className="subtle-btn profile-signout" onClick={() => void signOut()}><Icon name="logout" size={16} /> Sign out</button>
+          </div> : <>
+            {section === "Chats" ? <div className="inbox-controls"><label className="inbox-search"><Icon name="search" size={18} /><input aria-label="Search your conversations" value={inboxQuery} onChange={(e) => setInboxQuery(e.target.value)} placeholder="Search conversations" /><kbd>⌘ K</kbd></label><div className="inbox-filters"><button className={inboxFilter === "all" ? "active" : ""} onClick={() => setInboxFilter("all")}>All chats</button><button className={inboxFilter === "unread" ? "active" : ""} onClick={() => setInboxFilter("unread")}>Unread{friendConvos.filter((c) => c.unreadCount > 0).length > 0 && <span>{friendConvos.filter((c) => c.unreadCount > 0).length}</span>}</button><button className="discover-link" onClick={() => setSection("Friends")}><Icon name="plus" size={16} /> Find friends</button></div><div className="section-title inbox-section-title">MESSAGES <span>{filteredConvos.length}</span></div></div> : <label className="search-wrap"><Icon name="search" size={18} /><input aria-label="Search by username or platform UID" value={term} onChange={(e) => setTerm(e.target.value)} placeholder="Find someone by @username or UID" /><kbd>⌘ K</kbd></label>}
             {section !== "Chats" && term && <div className="search-results">{searchResults.length ? searchResults.map((person) => <div className="search-result" key={person.userId}><div className="avatar">✳</div><div className="search-person"><b>@{person.username}</b><small>{person.userId}</small></div><button className="mini-btn" disabled={busy} onClick={() => act(() => api("friend-request", { userId: person.userId }), "Friend request sent.")}>Add friend</button></div>) : <div className="search-empty">No matching people yet.</div>}</div>}
-            {section === "Chats" && <><div className="conversation-list">{filteredConvos.map((c) => <ConversationRow key={c.$id} conversation={c} onClick={() => loadMessages(c)} active={selected?.$id === c.$id}/>)}</div>{friendConvos.length === 0 ? <Empty icon="chat" title="Your inbox is ready" copy="Find a friend and start a conversation. Your private chats will appear here."/> : filteredConvos.length === 0 ? <Empty icon="search" title={inboxFilter === "unread" ? "You’re all caught up" : "No chats match that search"} copy={inboxFilter === "unread" ? "New messages will show up here." : "Try another name or message."}/>: null}</>}
-          {section === "Friends" && <><div className="section-title">FRIENDS <span>{friends.length}</span></div>{friends.length ? friends.map((id) => <FriendRow key={id} id={id} onBlock={() => { if (confirm("Block this person? Your private chat access will be revoked.")) act(() => api("block", { userId: id }), "This person is blocked."); }} onStart={() => act(async () => { const r = await api("open-private", { userId: id }); await refresh(); await loadMessages(r.conversation); }, "Conversation opened.")}/>) : <Empty icon="friends" title="Your circle starts here" copy="Search for someone by username or UID to send a friend request."/>}{data.requests.length > 0 && <><div className="section-title spaced">PENDING REQUESTS <span>{data.requests.length}</span></div>{data.requests.map((r) => <div className="request-row" key={r.$id}><div className="avatar"><Icon name="spark" size={18}/></div><div className="search-person"><b>Someone found you</b><small>Anonymous profile · {r.from.slice(0, 8)}…</small></div><button className="mini-btn" onClick={() => act(() => api("respond-friend", { id: r.$id, accept: true }), "Friend request accepted.")}>Accept</button><button className="icon-btn" aria-label="Decline request" onClick={() => act(() => api("respond-friend", { id: r.$id, accept: false }))}><Icon name="close" size={16}/></button></div>)}</>}</>}
-            {section === "Groups" && <><form className="create-group" onSubmit={(e) => { e.preventDefault(); act(async () => { await api("create-group", { title: groupName }); setGroupName(""); }, "Your group is ready."); }}><input value={groupName} onChange={(e) => setGroupName(e.target.value)} placeholder="Name a new group" maxLength={48}/><button className="primary-btn" disabled={busy || !groupName.trim()}><Icon name="plus" size={16}/> Create group</button></form><div className="section-title">YOUR GROUPS <span>{groupConvos.length}</span></div>{groupConvos.length ? groupConvos.map((c) => <ConversationRow key={c.$id} conversation={c} onClick={() => loadMessages(c)} active={selected?.$id === c.$id}/>) : <Empty icon="groups" title="Nothing but room to talk" copy="Create a group for the conversations you want to have."/>}</>}
-            {section === "Invitations" && <>{data.invitations.length + data.requests.length === 0 ? <Empty icon="invitations" title="No invitations right now" copy="New requests and group invites will show up here."/> : <>{data.requests.map((r) => <div className="request-row" key={r.$id}><div className="avatar"><Icon name="spark" size={18}/></div><div className="search-person"><b>Friend request</b><small>From UID {r.from.slice(0, 8)}…</small></div><button className="mini-btn" onClick={() => act(() => api("respond-friend", { id: r.$id, accept: true }))}>Accept</button><button className="icon-btn" onClick={() => act(() => api("respond-friend", { id: r.$id, accept: false }))}><Icon name="close" size={16}/></button></div>)}{data.invitations.map((inv) => <div className="request-row" key={inv.$id}><div className="avatar group"><Icon name="groups" size={17}/></div><div className="search-person"><b>Group invitation</b><small>UID {inv.from.slice(0, 8)}… invited you</small></div><button className="mini-btn" onClick={() => act(() => api("respond-invite", { id: inv.$id, accept: true }), "You joined the group.")}>Accept</button><button className="icon-btn" onClick={() => act(() => api("respond-invite", { id: inv.$id, accept: false }))}><Icon name="close" size={16}/></button></div>)}</>}</>}
+            {section === "Chats" && <><div className="conversation-list">{filteredConvos.map((c) => <ConversationRow key={c.$id} conversation={c} onClick={() => loadMessages(c)} active={selected?.$id === c.$id} />)}</div>{friendConvos.length === 0 ? <Empty icon="chat" title="Your inbox is ready" copy="Find a friend and start a conversation. Your private chats will appear here." /> : filteredConvos.length === 0 ? <Empty icon="search" title={inboxFilter === "unread" ? "You’re all caught up" : "No chats match that search"} copy={inboxFilter === "unread" ? "New messages will show up here." : "Try another name or message."} /> : null}</>}
+            {section === "Friends" && <><div className="section-title">FRIENDS <span>{friends.length}</span></div>{friends.length ? friends.map((id) => <FriendRow key={id} id={id} username={data.friendUsernames?.[id]} onBlock={() => void blockFriend(id)} onStart={() => act(async () => { const r = await api("open-private", { userId: id }); await refresh(); await loadMessages(r.conversation); }, "Conversation opened.")} />) : <Empty icon="friends" title="Your circle starts here" copy="Search for someone by username or UID to send a friend request." />}{data.requests.length > 0 && <><div className="section-title spaced">PENDING REQUESTS <span>{data.requests.length}</span></div>{data.requests.map((r) => <div className="request-row" key={r.$id}><div className="avatar"><Icon name="spark" size={18} /></div><div className="search-person"><b>Someone found you</b><small>Anonymous profile · {r.from.slice(0, 8)}…</small></div><button className="mini-btn" onClick={() => act(() => api("respond-friend", { id: r.$id, accept: true }), "Friend request accepted.")}>Accept</button><button className="icon-btn" aria-label="Decline request" onClick={() => act(() => api("respond-friend", { id: r.$id, accept: false }))}><Icon name="close" size={16} /></button></div>)}</>}</>}
+            {section === "Groups" && <><form className="create-group" onSubmit={(e) => { e.preventDefault(); act(async () => { await api("create-group", { title: groupName }); setGroupName(""); }, "Your group is ready."); }}><input value={groupName} onChange={(e) => setGroupName(e.target.value)} placeholder="Name a new group" maxLength={48} /><button className="primary-btn" disabled={busy || !groupName.trim()}><Icon name="plus" size={16} /> Create group</button></form><div className="section-title">YOUR GROUPS <span>{groupConvos.length}</span></div>{groupConvos.length ? groupConvos.map((c) => <ConversationRow key={c.$id} conversation={c} onClick={() => loadMessages(c)} active={selected?.$id === c.$id} />) : <Empty icon="groups" title="Nothing but room to talk" copy="Create a group for the conversations you want to have." />}</>}
+            {section === "Invitations" && <>{data.invitations.length + data.requests.length === 0 ? <Empty icon="invitations" title="No invitations right now" copy="New requests and group invites will show up here." /> : <>{data.requests.map((r) => <div className="request-row" key={r.$id}><div className="avatar"><Icon name="spark" size={18} /></div><div className="search-person"><b>Friend request</b><small>From UID {r.from.slice(0, 8)}…</small></div><button className="mini-btn" onClick={() => act(() => api("respond-friend", { id: r.$id, accept: true }))}>Accept</button><button className="icon-btn" onClick={() => act(() => api("respond-friend", { id: r.$id, accept: false }))}><Icon name="close" size={16} /></button></div>)}{data.invitations.map((inv) => <div className="request-row" key={inv.$id}><div className="avatar group"><Icon name="groups" size={17} /></div><div className="search-person"><b>Group invitation</b><small>UID {inv.from.slice(0, 8)}… invited you</small></div><button className="mini-btn" onClick={() => act(() => api("respond-invite", { id: inv.$id, accept: true }), "You joined the group.")}>Accept</button><button className="icon-btn" onClick={() => act(() => api("respond-invite", { id: inv.$id, accept: false }))}><Icon name="close" size={16} /></button></div>)}</>}</>}
           </>}
-          {!data.profile && <div className="profile-nudge"><Icon name="spark" size={18}/><p>Claim a username before you start connecting.</p><button onClick={() => setSection("Profile")}>Set up profile <Icon name="arrow-up-right" size={15}/></button></div>}
+          {!data.profile && <div className="profile-nudge"><Icon name="spark" size={18} /><p>Claim a username before you start connecting.</p><button onClick={() => setSection("Profile")}>Set up profile <Icon name="arrow-up-right" size={15} /></button></div>}
         </section>
         <section className={`chat-pane ${selected ? "show-chat" : ""}`}>
           {selected ? <>
             <div className="chat-header">
-              <button className="back-mobile" aria-label="Back to chats" onClick={() => setSelected(null)}><Icon name="arrow-left" size={19}/></button>
+              <button className="back-mobile" aria-label="Back to chats" onClick={() => setSelected(null)}><Icon name="arrow-left" size={19} /></button>
               <div className="chat-ident">
                 <div className={`avatar chat-header-avatar ${selected.kind === "group" ? "group" : ""}`}>{selected.kind === "group" ? "◫" : selected.title?.slice(0, 1).toUpperCase() || "✳"}</div>
                 <div>
                   <b>{selected.kind === "group" ? selected.title : `@${selected.title || "friend"}`}</b>
-                  <span>{selected.kind === "group" ? "Group chat · everyone stays anonymous" : "Friends · private conversation"}</span>
+                  <span>{selected.kind === "group" ? "Group conversation" : "Friends · private conversation"}</span>
                 </div>
               </div>
               <div className="chat-tools">
                 {selected.kind === "group" && <>
-                  <button className="icon-btn" title="Invite someone" aria-label="Invite someone" onClick={() => {
-                    const id = prompt("Enter the person’s username or UID");
-                      const generation = accountGenerationRef.current;
-                      if (id) api("search", { term: id }).then((r) => {
-                        if (generation !== accountGenerationRef.current) return;
-                        const p = r.results?.[0];
-                        if (!p) throw new Error("No user found. Search by their exact username or UID.");
-                        return act(() => api("invite-group", { conversationId: selected.$id, userId: p.userId }), "Invite sent — they’ll join only if they accept.");
-                      }).catch((e) => {
-                        if (generation === accountGenerationRef.current) setError(e instanceof Error ? e.message : "Couldn't send the invite.");
-                      });
-                  }}><Icon name="plus" size={18}/></button>
-                  <button className="icon-btn" title="Leave group" aria-label="Leave group" onClick={leaveSelectedGroup}><Icon name="arrow-up-right" size={17}/></button>
-                  {selected.ownerId === data.user.id && <button className="icon-btn group-destructive" title="Disband group for everyone" aria-label="Disband group for everyone" onClick={disbandSelectedGroup}><Icon name="trash" size={17}/></button>}
+                  <button className="icon-btn" title="Invite someone" aria-label="Invite someone" onClick={() => void inviteIntoSelectedGroup()}><Icon name="plus" size={18} /></button>
+                  <button className="icon-btn" title="Leave group" aria-label="Leave group" onClick={leaveSelectedGroup}><Icon name="arrow-up-right" size={17} /></button>
+                  {selected.ownerId === data.user.id && <button className="icon-btn group-destructive" title="Disband group for everyone" aria-label="Disband group for everyone" onClick={disbandSelectedGroup}><Icon name="trash" size={17} /></button>}
                 </>}
-                <button className="icon-btn" title="Report conversation" aria-label="Report conversation" onClick={() => {
-                  const reason = prompt("Tell us what happened");
-                  if (reason) act(() => api("report", { conversationId: selected.$id, reason }));
-                }}><Icon name="flag" size={17}/></button>
+                <button className="icon-btn" title="Report conversation" aria-label="Report conversation" onClick={() => void reportConversation()}><Icon name="flag" size={17} /></button>
               </div>
             </div>
             <div
@@ -547,29 +811,70 @@ export default function ChatApp() {
                 <div className={`message-row ${m.isMine ? "mine" : ""} ${animatedMessageIds.has(m.$id) ? "new-message" : ""}`} key={m.$id}>
                   <div className="message-avatar">{selected.kind === "group" ? "✳" : (m.senderUsername || (m.isMine ? data.profile?.username : selected.title) || "f").slice(0, 1).toUpperCase()}</div>
                   <div className="message-body">
-                    <div className="message-label">{selected.kind === "private" ? `@${m.senderUsername || (m.isMine ? data.profile?.username : selected.title) || "friend"}` : "ANONYMOUS"}</div>
+                    {selected.kind === "private" && <div className="message-label">@{m.senderUsername || (m.isMine ? data.profile?.username : selected.title) || "friend"}</div>}
                     <div className="bubble">{m.body}</div>
                     <time>{new Date(m.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time>
                   </div>
-                  <button className="message-delete" type="button" aria-label="Delete message for me" title="Delete for me" disabled={deletingMessageId === m.$id} onClick={() => void deleteMessageForMe(m)}><Icon name="trash" size={15}/></button>
+                  <button className="message-delete" type="button" aria-label="Delete message for me" title="Delete for me" disabled={m.pending || deletingMessageId === m.$id} onClick={() => void deleteMessageForMe(m)}><Icon name="trash" size={15} /></button>
                 </div>
               )) : <div className="chat-empty"><span>✳</span><h3>First message energy.</h3><p>Keep it real, keep it kind.</p></div>}
             </div>
             {showJumpToLatest && <button className="jump-to-latest" onClick={() => {
               stickToBottomRef.current = true;
               scrollMessagesToLatest("smooth");
-            }}><Icon name="arrow-down" size={17}/> Jump to latest</button>}
+            }}><Icon name="arrow-down" size={17} /> Jump to latest</button>}
             <form className="composer" onSubmit={sendMessage}>
-              <button className="composer-emoji" type="button" aria-label="Add a purple heart" onClick={() => setDraft((current) => `${current}💜`)}><Icon name="heart" size={18}/></button>
-              <input ref={composerInputRef} value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={sendingMessage ? "Sending your message…" : "Write a message…"} aria-label="Write a message" maxLength={2000}/>
+              <button className="composer-emoji" type="button" aria-label="Add a purple heart" onClick={() => setDraft((current) => `${current}💜`)}><Icon name="heart" size={18} /></button>
+              <input ref={composerInputRef} value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Write a message…" aria-label="Write a message" maxLength={2000} />
               <span className="char-count">{draft.length}/2000</span>
-              <button className="send-btn" type="submit" aria-label="Send message" disabled={!draft.trim() || sendingMessage}><Icon name="send" size={18}/></button>
+              <button className="send-btn" type="submit" aria-label="Send message" disabled={!draft.trim()}><Icon name="send" size={18} /></button>
             </form>
             <div className="composer-foot">{selected.kind === "group" ? "Your name stays hidden in this group" : "Just you and your friend in this chat"} <span>✦</span></div>
-          </> : <div className="chat-welcome"><div className="welcome-orbit"><span><Icon name="chat" size={22}/></span><i/><i/><i/></div><h2>Select a conversation</h2><p>Choose a chat from the list, or find a friend to message.</p><button className="text-link" onClick={() => setSection("Friends")}>Find friends <span>↗</span></button></div>}
+          </> : <div className="chat-welcome"><div className="welcome-orbit"><span><Icon name="chat" size={22} /></span><i /><i /><i /></div><h2>Select a conversation</h2><p>Choose a chat from the list, or find a friend to message.</p><button className="text-link" onClick={() => setSection("Friends")}>Find friends <span>↗</span></button></div>}
         </section>
       </div>
-      <nav className="mobile-nav">{mobileNavItems.map((item) => <button key={item} onClick={() => { setSection(item); setSelected(null); }} className={section === item ? "active" : ""}><span><Icon name={icons[item]} size={20}/></span>{item}</button>)}</nav>
+      {dialog && <div className="dialog-backdrop" onMouseDown={(event) => {
+        if (event.target === event.currentTarget) resolveDialog(dialog.kind === "confirm" ? false : null);
+      }}>
+        <section
+          className="app-dialog"
+          role={dialog.kind === "confirm" ? "alertdialog" : "dialog"}
+          aria-modal="true"
+          aria-labelledby="app-dialog-title"
+          aria-describedby="app-dialog-message"
+          onKeyDown={(event) => {
+            if (event.key === "Escape") resolveDialog(dialog.kind === "confirm" ? false : null);
+            if (event.key === "Enter" && dialog.kind === "text" && !event.shiftKey) {
+              event.preventDefault();
+              resolveDialog(dialogValue.trim() || null);
+            }
+          }}
+        >
+          <div className="dialog-mark"><Icon name={dialog.kind === "confirm" ? "shield" : "spark"} size={19} /></div>
+          <h2 id="app-dialog-title">{dialog.title}</h2>
+          <p id="app-dialog-message">{dialog.message}</p>
+          {dialog.kind === "text" && <textarea
+            className="dialog-field"
+            aria-label={dialog.inputLabel}
+            placeholder={dialog.placeholder}
+            value={dialogValue}
+            maxLength={dialog.maxLength}
+            rows={dialog.maxLength > 100 ? 4 : 1}
+            autoFocus
+            onChange={(event) => setDialogValue(event.target.value)}
+          />}
+          <div className="dialog-actions">
+            <button type="button" onClick={() => resolveDialog(dialog.kind === "confirm" ? false : null)}>Cancel</button>
+            <button
+              type="button"
+              className={dialog.kind === "confirm" && dialog.destructive ? "dialog-danger" : "dialog-primary"}
+              disabled={dialog.kind === "text" && !dialogValue.trim()}
+              onClick={() => resolveDialog(dialog.kind === "confirm" ? true : dialogValue.trim() || null)}
+            >{dialog.kind === "confirm" ? dialog.confirmLabel : dialog.confirmLabel}</button>
+          </div>
+        </section>
+      </div>}
+      <nav className="mobile-nav">{mobileNavItems.map((item) => <button key={item} onClick={() => { setSection(item); setSelected(null); }} className={section === item ? "active" : ""}><span><Icon name={icons[item]} size={20} /></span>{item}</button>)}</nav>
     </section>
   </main>;
 }
@@ -579,19 +884,18 @@ function ConversationRow({ conversation, onClick, active }: { conversation: Conv
   const time = conversation.lastMessageAt ? new Date(conversation.lastMessageAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
   return <button className={`conversation-row inbox-row ${active ? "selected" : ""}`} onClick={onClick}><div className={`avatar inbox-avatar ${conversation.kind === "group" ? "group" : ""}`}>{conversation.kind === "group" ? "◫" : name.slice(0, 1).toUpperCase()}</div><div className="conversation-info"><b>{conversation.kind === "group" ? name : `@${name}`}</b><span>{conversation.lastMessageMine ? "You: " : ""}{conversation.preview || (conversation.kind === "group" ? "Group space · anonymous" : "Start a conversation")}</span></div><div className="inbox-row-meta">{time && <time>{time}</time>}{conversation.unreadCount > 0 ? <span className="unread-badge">{conversation.unreadCount > 99 ? "99+" : conversation.unreadCount}</span> : <small>{conversation.kind === "group" ? "GROUP" : ""}</small>}</div></button>;
 }
-function FriendRow({ id, onStart, onBlock }: { id: string; onStart: () => void; onBlock: () => void }) {
-  const [person, setPerson] = useState<Person | null>(null);
-  useEffect(() => { fetch("/api/data", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "search", term: id }) }).then((r) => r.json()).then((r) => setPerson(r.results?.[0] || { userId: id, username: id.slice(0, 10) })); }, [id]);
-  return <div className="friend-row friend-row-card"><button className="friend-open" onClick={onStart} aria-label={`Open private chat with @${person?.username || "friend"}`}><div className="avatar inbox-avatar">{person?.username?.slice(0, 1).toUpperCase() || "✳"}</div><div className="search-person"><b>@{person?.username || "…"}</b><small>Your friend · tap to open chat</small></div><span className="friend-open-icon">↗</span></button><button className="icon-btn" title="Block person" aria-label="Block person" onClick={onBlock}>⊘</button></div>;
+function FriendRow({ id, username, onStart, onBlock }: { id: string; username?: string; onStart: () => void; onBlock: () => void }) {
+  const displayName = username || id.slice(0, 10);
+  return <div className="friend-row friend-row-card"><button className="friend-open" onClick={onStart} aria-label={`Open private chat with @${displayName}`}><div className="avatar inbox-avatar">{displayName.slice(0, 1).toUpperCase() || "✳"}</div><div className="search-person"><b>@{displayName}</b><small>Your friend · tap to open chat</small></div><span className="friend-open-icon">↗</span></button><button className="icon-btn" title="Block person" aria-label="Block person" onClick={onBlock}>⊘</button></div>;
 }
-function Empty({ icon, title, copy }: { icon: IconName; title: string; copy: string }) { return <div className="empty-state"><div className="empty-icon"><Icon name={icon} size={21}/></div><h3>{title}</h3><p>{copy}</p></div>; }
+function Empty({ icon, title, copy }: { icon: IconName; title: string; copy: string }) { return <div className="empty-state"><div className="empty-icon"><Icon name={icon} size={21} /></div><h3>{title}</h3><p>{copy}</p></div>; }
 function FeedbackToast({ error, notice, onDismiss }: { error: string; notice: string; onDismiss: () => void }) {
   const message = error || notice;
   if (!message) return null;
   return <div className={`feedback-toast ${error ? "is-error" : "is-success"}`} role={error ? "alert" : "status"} aria-live={error ? "assertive" : "polite"} aria-atomic="true">
-    <span className="feedback-mark"><Icon name={error ? "close" : "spark"} size={17}/></span>
+    <span className="feedback-mark"><Icon name={error ? "close" : "spark"} size={17} /></span>
     <span className="feedback-message">{message}</span>
-    <button type="button" aria-label="Dismiss notification" onClick={onDismiss}><Icon name="close" size={16}/></button>
+    <button type="button" aria-label="Dismiss notification" onClick={onDismiss}><Icon name="close" size={16} /></button>
   </div>;
 }
 function Avatar({ image, fallback, className }: { image?: string; fallback: string; className: string }) {
