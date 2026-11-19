@@ -18,6 +18,8 @@ A dark, mobile-first anonymous messaging MVP built with Next.js App Router, Type
 4. Run `npm run db:setup` to create a serverless TablesDB database, private tables, columns, indexes, and the private profile-media bucket. It leaves dedicated capacity unset to use the free shared database tier. The API key needs database/table read/write and Storage file read/write/delete permissions.
 5. Run `npm run dev` and open `http://localhost:3000`.
 
+For an existing deployment, rerun `npm run db:setup` after pulling updates that add profile fields or storage resources. The setup script adds missing resources without replacing existing profile data.
+
 The Next.js scripts start Node with its system CA store enabled so the server can validate Appwrite HTTPS certificates in environments that install trusted local certificate authorities.
 
 `NEXT_PUBLIC_APPWRITE_ENDPOINT` and `NEXT_PUBLIC_APPWRITE_PROJECT_ID` are public identifiers. `APPWRITE_API_KEY` is server-only. The server uses the key to access tables whose client permissions are empty; the server route performs the user and membership checks before each operation. Do not expose the API key or give client apps direct database access.
@@ -36,7 +38,7 @@ The Next.js scripts start Node with its system CA store enabled so the server ca
 | `blocks` | Block relationships checked before friend requests | `from`, `to` |
 | `reports` | Private moderation submissions | See Appwrite console for moderation access |
 
-Tables have no client permissions and row security is enabled. Messages store `senderId` for moderation, but message APIs omit that field and return only a boolean used to align the current user's bubbles. Usernames and profile pictures never appear in the conversation UI. Group membership is checked on every message read and send; leaving sets `leftAt` and prevents subsequent access. A new invitation is required to join again.
+Tables have no client permissions and row security is enabled. Message ownership stays server-side for moderation. Private friend chats show usernames; group messages remain anonymous. Group membership is checked on every message read and send; leaving sets `leftAt` and prevents subsequent access. A new invitation is required to join again.
 
 ## Current MVP scope
 

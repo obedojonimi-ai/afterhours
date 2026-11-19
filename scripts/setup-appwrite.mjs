@@ -76,6 +76,7 @@ const indexes = [
   ["memberships", "conversation_idx", "key", ["conversationId"]],
   ["memberships", "user_idx", "key", ["userId"]],
   ["messages", "conversation_idx", "key", ["conversationId"]],
+  ["messages", "conversation_created_idx", "key", ["conversationId", "createdAt"]],
   ["messages", "sender_idx", "key", ["senderId"]],
   ["read_states", "user_idx", "key", ["userId"]],
   ["read_states", "conversation_idx", "key", ["conversationId"]],
