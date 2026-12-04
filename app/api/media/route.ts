@@ -1,44 +1,47 @@
-import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
-import { collection, config, dbRequest, verifyJwt } from "@/lib/appwrite";
+import { NextResponse } from "next/server";
+import { getSessionCookieName, uploadMediaFile } from "@/lib/appwrite/server";
+import { getErrorStatus, isSameOriginRequest } from "@/lib/auth/request";
 
-type Profile = Record<string, unknown> & { $id: string };
-const bucket = "afterhours-media";
+const headers = { "Cache-Control": "no-store" };
 
-export async function GET(request: NextRequest) {
-  const jwt = (await cookies()).get("anon_session")?.value;
-  if (!jwt) return NextResponse.json({ error: "Sign in to view this image." }, { status: 401 });
-
+export async function POST(request: Request) {
+  if (!isSameOriginRequest(request)) {
+    return NextResponse.json({ error: "Request could not be verified." }, { status: 403, headers });
+  }
+  const session = (await cookies()).get(getSessionCookieName())?.value;
+  if (!session) {
+    return NextResponse.json({ error: "Sign in to upload media." }, { status: 401, headers });
+  }
+  let formData: FormData;
   try {
-    const user = await verifyJwt(jwt);
-    const fileId = request.nextUrl.searchParams.get("file") || "";
-    if (!/^[a-zA-Z0-9._-]{1,36}$/.test(fileId)) {
-      return NextResponse.json({ error: "Image not found." }, { status: 404 });
-    }
-
-    const profile = await dbRequest<Profile>(`${collection("profiles")}/${user.$id}`);
-    if (profile.avatarImage !== fileId && profile.chatBackground !== fileId) {
-      return NextResponse.json({ error: "Image not found." }, { status: 404 });
-    }
-
-    const { endpoint, project, key } = config();
-    const image = await fetch(`${endpoint}/storage/buckets/${bucket}/files/${encodeURIComponent(fileId)}/view`, {
-      headers: { "X-Appwrite-Project": project, "X-Appwrite-Key": key },
-      cache: "no-store",
-    });
-    if (!image.ok) {
-      return NextResponse.json({ error: "Couldn't load the image." }, { status: image.status === 404 ? 404 : 502 });
-    }
-
-    return new Response(image.body, {
-      headers: {
-        "Content-Type": "image/webp",
-        "Cache-Control": "no-store",
-        "X-Content-Type-Options": "nosniff",
-      },
-    });
+    formData = await request.formData();
+  } catch {
+    return NextResponse.json({ error: "Upload a valid file." }, { status: 400, headers });
+  }
+  const file = formData.get("file");
+  if (!(file instanceof File)) {
+    return NextResponse.json({ error: "Choose a file to upload." }, { status: 400, headers });
+  }
+  try {
+    const uploaded = await uploadMediaFile(session, file);
+    return uploaded
+      ? NextResponse.json({ file: uploaded }, { status: 201, headers })
+      : NextResponse.json({ error: "Your profile could not be found." }, { status: 404, headers });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Couldn't load the image.";
-    return NextResponse.json({ error: message }, { status: message.includes("session has expired") ? 401 : 502 });
+    const status = getErrorStatus(error);
+    if (status === 401) return NextResponse.json({ error: "Your session has expired. Sign in again." }, { status: 401, headers });
+    if (status === 400) {
+      return NextResponse.json({
+        error: error instanceof Error ? error.message : "The file content is not allowed.",
+      }, { status: 400, headers });
+    }
+    if (status === 413 || status === 415) {
+      return NextResponse.json({ error: error instanceof Error ? error.message : "Invalid file." }, { status, headers });
+    }
+    console.error("Media upload failed", error);
+    return NextResponse.json({
+      error: error instanceof Error ? error.message : "Media upload is unavailable right now.",
+    }, { status: 503, headers });
   }
 }

@@ -1,74 +1,27 @@
 <!doctype html>
 <html lang="en">
-
-<head>
+  <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#faf7ff">
-    <title>Afterhours is offline</title>
+    <meta name="theme-color" content="#f7f7f4">
+    <title>You’re offline · Social & Chats</title>
     <style>
-        :root {
-            color-scheme: light;
-            --ink: #281b35;
-            --muted: #84778f;
-            --accent: #c026d3
-        }
-
-        * {
-            box-sizing: border-box
-        }
-
-        body {
-            min-height: 100vh;
-            margin: 0;
-            display: grid;
-            place-items: center;
-            padding: 24px;
-            background: radial-gradient(ellipse at 50% 10%, #f3ddff, transparent 55%), #faf7ff;
-            color: var(--ink);
-            font: 16px/1.5 system-ui, sans-serif
-        }
-
-        main {
-            width: min(100%, 380px);
-            text-align: center
-        }
-
-        img {
-            width: 72px;
-            height: 72px;
-            margin-bottom: 20px
-        }
-
-        h1 {
-            margin: 0 0 8px;
-            font-size: 26px
-        }
-
-        p {
-            margin: 0;
-            color: var(--muted)
-        }
-
-        button {
-            margin-top: 24px;
-            padding: 12px 18px;
-            border: 0;
-            border-radius: 12px;
-            background: var(--accent);
-            color: white;
-            font: 700 14px system-ui, sans-serif
-        }
+      :root { color-scheme: light dark; font-family: Arial, Helvetica, sans-serif; background: #f7f7f4; color: #202b29; }
+      @media (prefers-color-scheme: dark) { :root { background: #111817; color: #edf3ef; } }
+      * { box-sizing: border-box; }
+      body { display: grid; min-height: 100vh; place-items: center; margin: 0; padding: 24px; }
+      main { max-width: 420px; text-align: center; }
+      .mark { display: grid; width: 54px; height: 54px; place-items: center; margin: 0 auto 22px; border-radius: 18px; background: #27695d; color: #fff; font-size: 25px; }
+      p { color: #77817d; line-height: 1.6; }
+      a { display: inline-block; margin-top: 12px; color: #27695d; font-weight: 700; }
     </style>
-</head>
-
-<body>
+  </head>
+  <body>
     <main>
-        <img src="/icon-192.png" alt="">
-        <h1>You’re offline</h1>
-        <p>Your saved chats remain on this device. Reconnect to send messages and sync updates.</p>
-        <button onclick="location.reload()">Try again</button>
+      <div class="mark" aria-hidden="true">···</div>
+      <h1>You’re offline</h1>
+      <p>This starter version can show this page without a connection. Downloaded conversations and posts will be available after offline sync is built.</p>
+      <a href="/home">Try your home space</a>
     </main>
-</body>
-
+  </body>
 </html>

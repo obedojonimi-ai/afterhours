@@ -1,60 +1,45 @@
-# afterhours
+# Social & Chats
 
-A dark, mobile-first anonymous messaging MVP built with Next.js App Router, TypeScript, Tailwind CSS 4, and Appwrite Cloud TablesDB.
+A mobile-first messaging and social networking platform is planned for this repository. Product requirements and engineering direction are documented before feature implementation.
 
-## Implementation plan
+## Project status
 
-1. Establish Appwrite email/password accounts with username/password sign-in, keep account recovery email-based, and exchange a verified Appwrite JWT for a short-lived HTTP-only app cookie.
-2. Store profiles, friendships, invitations, conversations, memberships, messages, read states, blocks, and reports in private Appwrite tables.
-3. Route all database access through server handlers. Authenticate every request and enforce friend or active-group membership before reading or writing a conversation.
-4. Build responsive Chats, Friends, Groups, Invitations, and Profile screens with search, empty states, errors, and confirmation for leaving groups.
-5. Provision required tables, columns, and indexes using the setup script, then verify with lint and production build.
+The application includes email/password registration and sign-in, server-side 10-digit ID allocation, Appwrite profile mapping, protected workspace routes, editable profile details and privacy preference, text and media one-to-one messaging, group and owner-published channel features, and initial social feed operations. Group and channel schemas and low-level Appwrite row/index operations have been verified. Email verification, social stories, notifications, and physical retention synchronisation are not implemented. Authenticated browser-to-server end-to-end tests remain outstanding.
 
-## Configure Appwrite
+## Documentation
 
-1. Copy `.env.example` to `.env.local` and fill in the endpoint, project ID, and server API key. Keep `.env.local` private; it is ignored by Git. The API key must never use a `NEXT_PUBLIC_` name.
-2. Use `APPWRITE_DATABASE_ID=afterhours` or choose another ID consistently.
-3. In Appwrite Console, add your local and production application origins to **Auth → Security → Platforms → Web**. Enable Email/Password in **Auth → Settings → Auth methods**. Google sign-in is not used.
-4. Run `npm run db:setup` to create a serverless TablesDB database, private tables, columns, indexes, and the private profile-media bucket. It leaves dedicated capacity unset to use the free shared database tier. The API key needs database/table read/write and Storage file read/write/delete permissions.
-5. Run `npm run dev` and open `http://localhost:3000`.
+- [`AGENTS.md`](./AGENTS.md) — development instructions.
+- [`SPEC.md`](./SPEC.md) — product requirements.
+- [`DECISION.md`](./DECISION.md) — approved decisions and unresolved questions.
+- [`ARCHITECTURE.md`](./ARCHITECTURE.md) — planned technical architecture.
+- [`CHANGELOG.md`](./CHANGELOG.md) — project history and changelog format.
 
-For an existing deployment, rerun `npm run db:setup` after pulling updates that add profile fields or storage resources. The setup script adds missing resources without replacing existing profile data.
+## Technology baseline
 
-The Next.js scripts start Node with its system CA store enabled so the server can validate Appwrite HTTPS certificates in environments that install trusted local certificate authorities.
+The repository currently uses Next.js 16, React 19, TypeScript, and Tailwind CSS 4. Appwrite is integrated for server-side authentication and profile storage through its REST API; Dexie.js is part of the approved stack but is not installed yet. Existing installed versions and the lockfile are preserved.
 
-`NEXT_PUBLIC_APPWRITE_ENDPOINT` and `NEXT_PUBLIC_APPWRITE_PROJECT_ID` are public identifiers. `APPWRITE_API_KEY` is server-only. The server uses the key to access tables whose client permissions are empty; the server route performs the user and membership checks before each operation. Do not expose the API key or give client apps direct database access.
+## Development commands
 
-## Data model
+- `npm run dev` — start the development server.
+- `npm run build` — create a production build.
+- `npm run start` — run a production build.
+- `npm run lint` — run ESLint.
+- `npx --no-install tsc --noEmit` — check TypeScript types.
 
-| Table | Purpose | Important indexes |
-| --- | --- | --- |
-| `profiles` | UID-to-username profile and private appearance preferences | unique `username` |
-| `friendships` | Pending and accepted friend edges | `from`, `to` |
-| `invitations` | Explicit group invitations and responses | `to`, `conversationId` |
-| `conversations` | Private and group conversation metadata | server filters by participant or membership |
-| `memberships` | Group membership history; `leftAt` revokes access | `conversationId`, `userId` |
-| `messages` | Message body, moderation sender ID, timestamp | `conversationId`, `senderId` |
-| `read_states` | Per-user read timestamp for unread counts | `userId`, `conversationId` |
-| `blocks` | Block relationships checked before friend requests | `from`, `to` |
-| `reports` | Private moderation submissions | See Appwrite console for moderation access |
+`npm run db:setup` additively creates the `app_users`, `messages`, `blocks`, `groups`, `group_members`, `group_messages`, `channels`, `channel_members`, and `channel_posts` TablesDB tables and their indexes in the configured Appwrite database. The setup and group/channel schema were verified against the configured database. `appwrite:local-platform` remains unavailable because its setup script is not part of this feature.
 
-Tables have no client permissions and row security is enabled. Message ownership stays server-side for moderation. Private friend chats show usernames; group messages remain anonymous. Group membership is checked on every message read and send; leaving sets `leftAt` and prevents subsequent access. A new invitation is required to join again.
+## Environment configuration
 
-## Current MVP scope
+`.env.example` lists the Appwrite settings. Keep real secrets in local environment files and out of Git. The Appwrite API key is used only in server code and must never receive a `NEXT_PUBLIC_` prefix.
 
-- Working email/password signup, username/password sign-in through a server-side username lookup, email password recovery, and profile setup during registration. The login lookup never returns a user's email to the browser.
-- Username/UID search, friend request send/accept/decline, private chats for accepted friends, group creation, invitation accept/decline, and leaving a group.
-- Text messages, timestamps, anonymous presentation, polling updates, unread counts, server-side membership checks, block/report endpoints, and basic server-side message/invitation throttles.
-- Profile photos, custom chat wallpapers, synced light/dark mode, and selectable accent colors. Images are resized in the browser and uploaded to a private Appwrite Storage bucket; the app serves them only to the signed-in account. A wallpaper's sampled color becomes the app accent. Run `npm run db:setup` to add the appearance columns and private media bucket to an existing project.
-- Account recovery email delivery depends on Appwrite email templates and configured redirect origins.
+The API key needs `sessions.write`, `users.write`, `databases.read`, `tables.read`, `tables.write`, `columns.read`, `columns.write`, `indexes.read`, `indexes.write`, `rows.read`, and `rows.write`. Keep its scopes as narrow as Appwrite allows. Run `npm run db:setup` after configuring the environment; it creates tables in the existing configured database.
 
-Moderation tooling and transactional rate limiting are not included yet. Messages update by short polling; Appwrite Realtime can replace polling when a per-user permission model is introduced.
+All configured data tables have row security enabled and no public table or row permissions. The server accesses them with the API key. The 10-digit application ID is the profile row ID, and `authUserId` maps the separate Appwrite Authentication ID. The auth limiter is currently process-local and must be replaced with a shared rate limiter before public deployment. Email verification is not implemented. Profile editing supports display name, bio, and private-account preference; username and ID are fixed. Bio length, username format, and the 4,000-character text limit are provisional. Private recipients cannot receive a first message until a chat-request/approval flow is defined. Group/channel message expiry is hidden on reads but physical cleanup is not implemented. Group/channel membership and subscription, invitations, moderation, and media are incomplete.
 
-The username login route looks up a profile and account email using the server API key, submits the supplied password to Appwrite's standard email/password session endpoint, then stores only a verified short-lived JWT in the app's HTTP-only cookie. The API key must have `users.read`, `users.write`, database/table read/write, and Storage file read/write/delete scopes for this flow, secure session renewal, and private media handling.
+## PWA foundation
 
-## Security notes
+The app includes a web manifest, a service worker, and a static offline page. The service worker caches only the offline page, the public SVG icon, and versioned Next.js static assets. It does not cache API responses or private user content. Device-specific installation and background notification behavior still need to be tested.
 
-- The API key pasted during setup should be rotated in Appwrite after it has been placed in a local environment, since it was shared in chat. Never commit it.
-- Set strong database/API key scopes, restrict Web platform origins, and configure email and OAuth redirects before deployment.
-- Account sessions are created on Appwrite. The browser obtains a short-lived JWT and sends it to `/api/session`, which verifies it before setting the app's HTTP-only cookie. The server revalidates that JWT on each data request.
-- The Appwrite API key bypasses Appwrite row permissions, so all database access stays server-side and routes must retain their explicit authorization checks.
+## Development approach
+
+Build the project in the phases in `ARCHITECTURE.md`. Implement one working slice at a time, verify it, and record meaningful changes in `CHANGELOG.md`. Do not mark planned features complete until their behavior has been implemented and tested.

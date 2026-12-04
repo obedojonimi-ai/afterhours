@@ -1,5 +1,5 @@
-import ChatApp from "./ui/chat-app";
+import { redirect } from "next/navigation";
 
-export default function Home() {
-  return <ChatApp />;
+export default function IndexPage() {
+  redirect("/home");
 }

@@ -1,25 +1,47 @@
-import type { Metadata } from "next";
-import { PwaRegistration } from "./ui/pwa";
+import type { Metadata, Viewport } from "next";
+import { PwaRegistration } from "@/components/pwa-registration";
+import { ThemeProvider } from "@/components/theme-provider";
 import "./globals.css";
 
+const themeBootstrap = `try {
+  const mode = localStorage.getItem("app-theme-mode");
+  if (mode === "light" || mode === "dark") {
+    document.documentElement.dataset.theme = mode;
+  }
+} catch {}
+`;
+
 export const metadata: Metadata = {
-  title: "afterhours — anonymous conversations",
-  description: "Real conversations. No names attached.",
-  manifest: "/manifest.webmanifest",
-  appleWebApp: { capable: true, statusBarStyle: "default", title: "Afterhours" },
-  icons: {
-    icon: [
-      { url: "/icon-192.png", sizes: "192x192", type: "image/png" },
-      { url: "/icon-512.png", sizes: "512x512", type: "image/png" },
-    ],
-    apple: [{ url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
+  title: {
+    default: "Social & Chats",
+    template: "%s | Social & Chats",
   },
+  description: "A connected space for conversations and community.",
+  applicationName: "Social & Chats",
+  manifest: "/manifest.webmanifest",
 };
 
-export default function RootLayout({ children }: LayoutProps<"/">) {
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#f7f7f4" },
+    { media: "(prefers-color-scheme: dark)", color: "#111817" },
+  ],
+};
+
+export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="en" className="h-full antialiased">
-      <body className="min-h-full flex flex-col"><PwaRegistration />{children}</body>
+    <html lang="en" suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: themeBootstrap }} />
+      </head>
+      <body>
+        <ThemeProvider>
+          <PwaRegistration />
+          {children}
+        </ThemeProvider>
+      </body>
     </html>
   );
 }
