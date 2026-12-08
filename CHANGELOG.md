@@ -4,6 +4,15 @@ This file records important project changes, completed features, architectural u
 
 ## [Unreleased]
 
+### Social post audience controls — 2026-12-09
+
+#### Added
+
+- Added `everyone` and `followers` audience support to social posts (`createSocialPost`, `POST /api/social`, and `SocialFeed` composer).
+- Enforced `canViewSocialPost` across `listSocialPosts`, `listSocialReplies`, `togglePostLike`, `toggleSocialBookmark`, `reportSocialPost`, `getSocialPoll`, `voteOnSocialPoll`, and `shareSocialPost`.
+- Added `shareable` flag to `SocialPost` and hid the `Share` action in the feed for non-shareable posts.
+- Upgraded `next` and `eslint-config-next` to `16.5.0` and enabled `experimental.agentUpgrade: "security"` in `next.config.ts`.
+
 ### Social content reporting — 2026-12-02
 
 #### Added

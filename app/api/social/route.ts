@@ -39,7 +39,7 @@ export async function POST(request: Request) {
   if (!session) return NextResponse.json({ error: "Sign in to publish." }, { status: 401, headers });
   let body: unknown;
   try { body = await request.json(); } catch { return NextResponse.json({ error: "Enter a valid post." }, { status: 400, headers }); }
-  if (!body || typeof body !== "object" || Object.keys(body).some((key) => !["body", "parentPostId", "postType", "pollOptions"].includes(key))) return NextResponse.json({ error: "Enter a valid post." }, { status: 400, headers });
+  if (!body || typeof body !== "object" || Object.keys(body).some((key) => !["body", "parentPostId", "postType", "pollOptions", "audience"].includes(key))) return NextResponse.json({ error: "Enter a valid post." }, { status: 400, headers });
   const values = body as Record<string, unknown>;
   const text = typeof values.body === "string" ? values.body.trim() : "";
   const parentPostId = values.parentPostId;
@@ -51,6 +51,10 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Choose a valid post." }, { status: 400, headers });
   }
   if ((postType !== "repost" && !text) || text.length > 4000) return NextResponse.json({ error: "Posts must contain 1 to 4,000 characters." }, { status: 400, headers });
+  const audience = values.audience ?? "everyone";
+  if (audience !== "everyone" && audience !== "followers") {
+    return NextResponse.json({ error: "Choose a valid audience." }, { status: 400, headers });
+  }
   const pollOptions = values.pollOptions;
   if (postType === "poll" && (!Array.isArray(pollOptions) || pollOptions.length < 2 || pollOptions.length > 6 || pollOptions.some((option) => typeof option !== "string" || !option.trim() || option.trim().length > 80))) {
     return NextResponse.json({ error: "Polls need 2 to 6 options, each up to 80 characters." }, { status: 400, headers });
@@ -62,6 +66,7 @@ export async function POST(request: Request) {
       typeof parentPostId === "string" ? parentPostId : undefined,
       postType as "post" | "reply" | "repost" | "quote" | "poll",
       postType === "poll" && Array.isArray(pollOptions) ? pollOptions.map((option) => String(option).trim()) : undefined,
+      audience,
     );
     return post ? NextResponse.json({ post }, { status: 201, headers }) : NextResponse.json({ error: "Your profile could not be found." }, { status: 404, headers });
   } catch (error) {

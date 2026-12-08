@@ -41,6 +41,7 @@ export function SocialFeed({ initialPosts, ownUserId }: Readonly<{ initialPosts:
   const [editBody, setEditBody] = useState("");
   const [pollMode, setPollMode] = useState(false);
   const [pollOptions, setPollOptions] = useState(["", ""]);
+  const [audience, setAudience] = useState<"everyone" | "followers">("everyone");
   const [reportingPostId, setReportingPostId] = useState<string | null>(null);
   const [reportReason, setReportReason] = useState("spam");
   const [reportDetails, setReportDetails] = useState("");
@@ -91,13 +92,14 @@ export function SocialFeed({ initialPosts, ownUserId }: Readonly<{ initialPosts:
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(pollMode ? { body, postType: "poll", pollOptions: cleanedOptions } : { body }),
+        body: JSON.stringify(pollMode ? { body, postType: "poll", pollOptions: cleanedOptions, audience } : { body, audience }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Your post could not be published.");
       setBody("");
       setPollMode(false);
       setPollOptions(["", ""]);
+      setAudience("everyone");
       setPosts((current) => [data.post, ...current]);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Your post could not be published."); }
     finally { setBusy(false); }
@@ -376,7 +378,14 @@ export function SocialFeed({ initialPosts, ownUserId }: Readonly<{ initialPosts:
           {pollOptions.length < 6 && <button type="button" className="text-button" onClick={() => setPollOptions((current) => [...current, ""])}>Add option</button>}
         </div>
       )}
-      <div><small>{body.length}/4000 · {pollMode ? "Poll post" : "Text only for now"}</small><button className="primary-button" disabled={busy || !body.trim() || (pollMode && pollOptions.map((option) => option.trim()).filter(Boolean).length < 2)}>{busy ? "Publishing…" : "Post"}</button></div>
+      <div>
+        <small>{body.length}/4000 · {pollMode ? "Poll post" : "Text only for now"}</small>
+        <select aria-label="Post audience" value={audience} onChange={(event) => setAudience(event.target.value as "everyone" | "followers")}>
+          <option value="everyone">Everyone</option>
+          <option value="followers">Followers</option>
+        </select>
+        <button className="primary-button" disabled={busy || !body.trim() || (pollMode && pollOptions.map((option) => option.trim()).filter(Boolean).length < 2)}>{busy ? "Publishing…" : "Post"}</button>
+      </div>
     </form>
     <div className="feed-tabs"><button type="button" className="feed-tab" aria-current={feed === "for-you" ? "page" : undefined} onClick={() => void changeFeed("for-you")}>For you</button><button type="button" className="feed-tab" aria-current={feed === "following" ? "page" : undefined} onClick={() => void changeFeed("following")}>Following</button></div>
     {error && <p className="chat-error" role="alert">{error}</p>}
@@ -455,7 +464,9 @@ export function SocialFeed({ initialPosts, ownUserId }: Readonly<{ initialPosts:
               )}
               <button type="button" className="text-button" disabled={busy} onClick={() => void repost(post.postType === "repost" && post.sourcePost ? post.sourcePost.id : post.id)}>Repost</button>
               <button type="button" className="text-button" disabled={busy} onClick={() => setQuotingPostId((current) => current === post.id ? null : post.id)}>Quote</button>
-              <button type="button" className="text-button" disabled={busy} onClick={() => setSharingPostId((current) => current === post.id ? null : post.id)}>Share</button>
+              {post.shareable !== false && (
+                <button type="button" className="text-button" disabled={busy} onClick={() => setSharingPostId((current) => current === post.id ? null : post.id)}>Share</button>
+              )}
               <button type="button" className="text-button" disabled={busy} onClick={() => void toggleBookmark(post.id)}>{post.bookmarkedByMe ? "Saved" : "Bookmark"}</button>
               {ownUserId !== post.ownerId && (
                 <button type="button" className="text-button" disabled={busy} onClick={() => setReportingPostId((current) => current === post.id ? null : post.id)}>Report</button>

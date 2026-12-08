@@ -66,6 +66,7 @@ export type ChatMessage = {
 export type Community = { id: string; ownerId: string; name: string; description: string; createdAt: string };
 export type CommunityMessage = { id: string; communityId: string; senderId: string; body: string; operationId: string; createdAt: string; expiresAt: string };
 export type CommunityMember = { id: string; username: string; displayName: string; role: "owner" | "admin" | "member" };
+export type SocialAudience = "everyone" | "followers";
 export type SocialPost = {
   id: string;
   ownerId: string;
@@ -74,6 +75,8 @@ export type SocialPost = {
   body: string;
   parentPostId?: string;
   postType: "post" | "reply" | "repost" | "quote" | "poll";
+  audience?: SocialAudience;
+  shareable?: boolean;
   poll?: {
     id: string;
     options: Array<{ index: number; text: string; votes: number }>;
@@ -334,6 +337,34 @@ async function getBlockBetween(userA: string, userB: string) {
     ),
   ));
   return results.flatMap((result) => result.rows)[0] ?? null;
+}
+
+async function canViewSocialPost(
+  userId: string,
+  post: { ownerId: string; audience?: SocialAudience | null },
+) {
+  if (post.ownerId === userId) return true;
+  if (await getBlockBetween(userId, post.ownerId)) return false;
+  const { databaseId } = configuration();
+  let author: { isPrivate: boolean };
+  try {
+    author = await appwrite<{ isPrivate: boolean }>(
+      `/tablesdb/${encodeURIComponent(databaseId)}/tables/${usersTableId}/rows/${encodeURIComponent(post.ownerId)}`,
+    );
+  } catch (error) {
+    if ((error as AppwriteRequestError).status === 404) return false;
+    throw error;
+  }
+  if (!author.isPrivate && (post.audience ?? "everyone") === "everyone") return true;
+  const follow = await appwrite<{ rows: Array<{ status: string }> }>(
+    `/tablesdb/${encodeURIComponent(databaseId)}/tables/${followsTableId}/rows?${queries([
+      { method: "equal", attribute: "followerId", values: [userId] },
+      { method: "equal", attribute: "followedId", values: [post.ownerId] },
+      { method: "equal", attribute: "status", values: ["accepted"] },
+      { method: "limit", values: [1] },
+    ])}`,
+  );
+  return follow.rows.length > 0;
 }
 
 export type BlockedUser = {
@@ -955,7 +986,7 @@ export async function listSocialPosts(sessionSecret: string, feed: "for-you" | "
   if (before) params.append("queries[]", JSON.stringify({ method: "lessThan", attribute: "createdAt", values: [before] }));
   params.append("queries[]", JSON.stringify({ method: "orderDesc", attribute: "createdAt" }));
   params.append("queries[]", JSON.stringify({ method: "limit", values: [25] }));
-  const results = await appwrite<{ rows: Array<{ $id: string; ownerId: string; body: string; parentPostId?: string | null; postType?: "post" | "reply" | "repost" | "quote" | "poll"; createdAt: string }> }>(
+  const results = await appwrite<{ rows: Array<{ $id: string; ownerId: string; body: string; parentPostId?: string | null; postType?: "post" | "reply" | "repost" | "quote" | "poll"; audience?: SocialAudience | null; createdAt: string }> }>(
     `/tablesdb/${encodeURIComponent(databaseId)}/tables/${postsTableId}/rows?${params.toString()}`,
   );
   const rows = await Promise.all(results.rows.map(async (post): Promise<SocialPost | null> => {
@@ -970,21 +1001,18 @@ export async function listSocialPosts(sessionSecret: string, feed: "for-you" | "
         ])}`),
       ]);
       const status = follow.rows[0]?.status;
-      if (author.isPrivate && post.ownerId !== user.id && status !== "accepted") return null;
-      if (feed === "for-you" && post.ownerId !== user.id && author.isPrivate && status !== "accepted") return null;
+      if (post.ownerId !== user.id && (author.isPrivate || post.audience === "followers") && status !== "accepted") return null;
       let sourcePost: SocialPost["sourcePost"];
       if (post.parentPostId && (post.postType === "repost" || post.postType === "quote")) {
-        const source = await appwrite<{ $id: string; ownerId: string; body: string; createdAt: string }>(
+        const source = await appwrite<{ $id: string; ownerId: string; body: string; audience?: SocialAudience | null; createdAt: string }>(
           `/tablesdb/${encodeURIComponent(databaseId)}/tables/${postsTableId}/rows/${encodeURIComponent(post.parentPostId)}`,
         ).catch(() => null);
         if (source) {
           const sourceAuthor = await appwrite<{ $id: string; username: string; displayName: string; isPrivate: boolean }>(
             `/tablesdb/${encodeURIComponent(databaseId)}/tables/${usersTableId}/rows/${encodeURIComponent(source.ownerId)}`,
           ).catch(() => null);
-          if (!sourceAuthor || await getBlockBetween(user.id, source.ownerId)) {
-            if (post.postType === "repost") return null;
-          } else {
-            if (sourceAuthor.isPrivate && source.ownerId !== user.id) {
+          if (!sourceAuthor || await getBlockBetween(user.id, source.ownerId)) return null;
+          if (source.ownerId !== user.id && (sourceAuthor.isPrivate || source.audience === "followers")) {
               const sourceFollow = await appwrite<{ rows: Array<{ status: string }> }>(
                 `/tablesdb/${encodeURIComponent(databaseId)}/tables/${followsTableId}/rows?${queries([
                   { method: "equal", attribute: "followerId", values: [user.id] },
@@ -994,16 +1022,15 @@ export async function listSocialPosts(sessionSecret: string, feed: "for-you" | "
                 ])}`,
               );
               if (!sourceFollow.rows.length) return null;
-            }
-            sourcePost = {
-              id: source.$id,
-              ownerId: source.ownerId,
-              displayName: sourceAuthor.displayName,
-              username: sourceAuthor.username,
-              body: source.body,
-              createdAt: source.createdAt,
-            };
           }
+          sourcePost = {
+            id: source.$id,
+            ownerId: source.ownerId,
+            displayName: sourceAuthor.displayName,
+            username: sourceAuthor.username,
+            body: source.body,
+            createdAt: source.createdAt,
+          };
         } else if (post.postType === "repost") {
           return null;
         }
@@ -1035,7 +1062,8 @@ export async function listSocialPosts(sessionSecret: string, feed: "for-you" | "
         // Fallback if social interaction tables are not yet provisioned
       }
       const poll = post.postType === "poll" ? (await getSocialPoll(sessionSecret, post.$id).catch(() => null) ?? undefined) : undefined;
-      return { id: post.$id, ownerId: post.ownerId, username: author.username, displayName: author.displayName, body: post.body, parentPostId: post.parentPostId ?? undefined, postType: post.postType ?? "post", poll, sourcePost, createdAt: post.createdAt, followStatus: status ?? "none", likeCount, likedByMe, bookmarkedByMe } satisfies SocialPost;
+      const audience = post.audience ?? "everyone";
+      return { id: post.$id, ownerId: post.ownerId, username: author.username, displayName: author.displayName, body: post.body, parentPostId: post.parentPostId ?? undefined, postType: post.postType ?? "post", audience, shareable: audience === "everyone" && !author.isPrivate, poll, sourcePost, createdAt: post.createdAt, followStatus: status ?? "none", likeCount, likedByMe, bookmarkedByMe } satisfies SocialPost;
     } catch { return null; }
   }));
   return rows.filter((post): post is SocialPost => post !== null);
@@ -1319,14 +1347,13 @@ export async function togglePostLike(
   const user = await getUserProfile(sessionSecret);
   if (!user) return null;
   const { databaseId } = configuration();
-  try {
-    await appwrite<{ $id: string }>(
-      `/tablesdb/${encodeURIComponent(databaseId)}/tables/${postsTableId}/rows/${encodeURIComponent(postId)}`,
-    );
-  } catch (error) {
+  const post = await appwrite<{ ownerId: string; audience?: SocialAudience | null }>(
+    `/tablesdb/${encodeURIComponent(databaseId)}/tables/${postsTableId}/rows/${encodeURIComponent(postId)}`,
+  ).catch((error) => {
     if ((error as AppwriteRequestError).status === 404) return null;
     throw error;
-  }
+  });
+  if (!post || !(await canViewSocialPost(user.id, post))) return null;
   const existing = await appwrite<{ rows: Array<{ $id: string }> }>(
     `/tablesdb/${encodeURIComponent(databaseId)}/tables/${likesTableId}/rows?${queries([
       { method: "equal", attribute: "postId", values: [postId] },
@@ -1371,14 +1398,13 @@ export async function toggleSocialBookmark(
   const user = await getUserProfile(sessionSecret);
   if (!user) return null;
   const { databaseId } = configuration();
-  try {
-    await appwrite<{ $id: string }>(
-      `/tablesdb/${encodeURIComponent(databaseId)}/tables/${postsTableId}/rows/${encodeURIComponent(postId)}`,
-    );
-  } catch (error) {
+  const post = await appwrite<{ ownerId: string; audience?: SocialAudience | null }>(
+    `/tablesdb/${encodeURIComponent(databaseId)}/tables/${postsTableId}/rows/${encodeURIComponent(postId)}`,
+  ).catch((error) => {
     if ((error as AppwriteRequestError).status === 404) return null;
     throw error;
-  }
+  });
+  if (!post || !(await canViewSocialPost(user.id, post))) return null;
   const existing = await appwrite<{ rows: Array<{ $id: string }> }>(
     `/tablesdb/${encodeURIComponent(databaseId)}/tables/${bookmarksTableId}/rows?${queries([
       { method: "equal", attribute: "postId", values: [postId] },
@@ -1416,11 +1442,10 @@ export async function reportSocialPost(
   const user = await getUserProfile(sessionSecret);
   if (!user) return null;
   const { databaseId } = configuration();
-  const post = await appwrite<{ $id: string; ownerId: string }>(
+  const post = await appwrite<{ $id: string; ownerId: string; audience?: SocialAudience | null }>(
     `/tablesdb/${encodeURIComponent(databaseId)}/tables/${postsTableId}/rows/${encodeURIComponent(postId)}`,
   ).catch(() => null);
-  if (!post || post.ownerId === user.id) return null;
-  if (await getBlockBetween(user.id, post.ownerId)) return null;
+  if (!post || post.ownerId === user.id || !(await canViewSocialPost(user.id, post))) return null;
   const existing = await appwrite<{ rows: Array<{ $id: string }> }>(
     `/tablesdb/${encodeURIComponent(databaseId)}/tables/${socialReportsTableId}/rows?${queries([
       { method: "equal", attribute: "postId", values: [postId] },
@@ -1470,6 +1495,10 @@ export async function getSocialPoll(
   );
   const poll = pollResult.rows[0];
   if (!poll) return null;
+  const post = await appwrite<{ ownerId: string; audience?: SocialAudience | null }>(
+    `/tablesdb/${encodeURIComponent(databaseId)}/tables/${postsTableId}/rows/${encodeURIComponent(postId)}`,
+  ).catch(() => null);
+  if (!post || !(await canViewSocialPost(user.id, post))) return null;
   const [optionResult, ownVote, allVotes] = await Promise.all([
     appwrite<{ rows: Array<{ optionIndex: number; text: string }> }>(
       `/tablesdb/${encodeURIComponent(databaseId)}/tables/${pollOptionsTableId}/rows?${queries([
@@ -1517,6 +1546,10 @@ export async function voteOnSocialPoll(
     `/tablesdb/${encodeURIComponent(databaseId)}/tables/${pollsTableId}/rows/${encodeURIComponent(pollId)}`,
   ).catch(() => null);
   if (!poll) return null;
+  const post = await appwrite<{ ownerId: string; audience?: SocialAudience | null }>(
+    `/tablesdb/${encodeURIComponent(databaseId)}/tables/${postsTableId}/rows/${encodeURIComponent(poll.postId)}`,
+  ).catch(() => null);
+  if (!post || !(await canViewSocialPost(user.id, post))) return null;
   const option = await appwrite<{ rows: Array<{ $id: string; optionIndex: number }> }>(
     `/tablesdb/${encodeURIComponent(databaseId)}/tables/${pollOptionsTableId}/rows?${queries([
       { method: "equal", attribute: "pollId", values: [pollId] },
@@ -1789,26 +1822,14 @@ export async function shareSocialPost(
   const user = await getUserProfile(sessionSecret);
   if (!user) return null;
   const { databaseId } = configuration();
-  const post = await appwrite<{ $id: string; ownerId: string; body: string; parentPostId?: string | null }>(
+  const post = await appwrite<{ $id: string; ownerId: string; body: string; parentPostId?: string | null; audience?: SocialAudience | null }>(
     `/tablesdb/${encodeURIComponent(databaseId)}/tables/${postsTableId}/rows/${encodeURIComponent(postId)}`,
   ).catch(() => null);
-  if (!post) return null;
-  if (await getBlockBetween(user.id, post.ownerId)) return null;
+  if (!post || !(await canViewSocialPost(user.id, post))) return null;
   const author = await appwrite<{ $id: string; username: string; displayName: string; isPrivate: boolean }>(
     `/tablesdb/${encodeURIComponent(databaseId)}/tables/${usersTableId}/rows/${encodeURIComponent(post.ownerId)}`,
   ).catch(() => null);
   if (!author) return null;
-  if (author.isPrivate && post.ownerId !== user.id) {
-    const follow = await appwrite<{ rows: Array<{ status: string }> }>(
-      `/tablesdb/${encodeURIComponent(databaseId)}/tables/${followsTableId}/rows?${queries([
-        { method: "equal", attribute: "followerId", values: [user.id] },
-        { method: "equal", attribute: "followedId", values: [post.ownerId] },
-        { method: "equal", attribute: "status", values: ["accepted"] },
-        { method: "limit", values: [1] },
-      ])}`,
-    );
-    if (!follow.rows.length) return null;
-  }
   const snippet = post.body.length > 3000 ? `${post.body.slice(0, 2997)}...` : post.body;
   const body = `Shared post by @${author.username}:\n${snippet}\nPost: ${postId}`;
   const operationId = randomUUID();
@@ -1828,32 +1849,17 @@ export async function createSocialPost(
   parentPostId?: string,
   postType: "post" | "reply" | "repost" | "quote" | "poll" = "post",
   pollOptions?: string[],
+  audience: SocialAudience = "everyone",
 ) {
   const user = await getUserProfile(sessionSecret);
   if (!user) return null;
   const { databaseId } = configuration();
   if (parentPostId) {
     if (!/^\d{10}$/.test(parentPostId)) return null;
-    const parent = await appwrite<{ $id: string; ownerId: string }>(
+    const parent = await appwrite<{ $id: string; ownerId: string; audience?: SocialAudience | null }>(
       `/tablesdb/${encodeURIComponent(databaseId)}/tables/${postsTableId}/rows/${encodeURIComponent(parentPostId)}`,
     ).catch(() => null);
-    if (!parent) return null;
-    if (await getBlockBetween(user.id, parent.ownerId)) return null;
-    const owner = await appwrite<{ isPrivate: boolean }>(
-      `/tablesdb/${encodeURIComponent(databaseId)}/tables/${usersTableId}/rows/${encodeURIComponent(parent.ownerId)}`,
-    ).catch(() => null);
-    if (!owner) return null;
-    if (owner.isPrivate && parent.ownerId !== user.id) {
-      const follow = await appwrite<{ rows: Array<{ status: string }> }>(
-        `/tablesdb/${encodeURIComponent(databaseId)}/tables/${followsTableId}/rows?${queries([
-          { method: "equal", attribute: "followerId", values: [user.id] },
-          { method: "equal", attribute: "followedId", values: [parent.ownerId] },
-          { method: "equal", attribute: "status", values: ["accepted"] },
-          { method: "limit", values: [1] },
-        ])}`,
-      );
-      if (!follow.rows.length) return null;
-    }
+    if (!parent || !(await canViewSocialPost(user.id, parent))) return null;
     if (postType === "repost") {
       const existing = await appwrite<{ rows: Array<{ $id: string }> }>(
         `/tablesdb/${encodeURIComponent(databaseId)}/tables/${postsTableId}/rows?${queries([
@@ -1889,6 +1895,7 @@ export async function createSocialPost(
           body,
           parentPostId: parentPostId ?? null,
           postType,
+          audience,
           createdAt: new Date().toISOString(),
         },
         permissions: [],
@@ -1922,18 +1929,17 @@ export async function createSocialPost(
       ),
     ));
   }
-  return { id: row.$id, ownerId: user.id, username: user.username, displayName: user.displayName, body: row.body, parentPostId: row.parentPostId ?? undefined, postType: row.postType ?? "post", createdAt: row.createdAt, followStatus: "none" } satisfies SocialPost;
+  return { id: row.$id, ownerId: user.id, username: user.username, displayName: user.displayName, body: row.body, parentPostId: row.parentPostId ?? undefined, postType: row.postType ?? "post", audience, shareable: audience === "everyone" && !user.isPrivate, createdAt: row.createdAt, followStatus: "none" } satisfies SocialPost;
 }
 
 export async function listSocialReplies(sessionSecret: string, parentPostId: string): Promise<SocialPost[] | null> {
   const user = await getUserProfile(sessionSecret);
   if (!user) return null;
   const { databaseId } = configuration();
-  const parent = await appwrite<{ $id: string; ownerId: string }>(
+  const parent = await appwrite<{ $id: string; ownerId: string; audience?: SocialAudience | null }>(
     `/tablesdb/${encodeURIComponent(databaseId)}/tables/${postsTableId}/rows/${encodeURIComponent(parentPostId)}`,
   ).catch(() => null);
-  if (!parent) return null;
-  if (await getBlockBetween(user.id, parent.ownerId)) return null;
+  if (!parent || !(await canViewSocialPost(user.id, parent))) return null;
   const result = await appwrite<{ rows: Array<{ $id: string; ownerId: string; body: string; parentPostId: string; postType: "reply"; createdAt: string }> }>(
     `/tablesdb/${encodeURIComponent(databaseId)}/tables/${postsTableId}/rows?${queries([
       { method: "equal", attribute: "parentPostId", values: [parentPostId] },
